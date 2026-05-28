@@ -1,0 +1,74 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+cookies*.txt
+secrets.*
+data/*token*.json
+data/*tokens*.json
+data/*.local.json
+
+# Logs and runtime process files
+logs/
+*.log
+*.log.*
+*.pid
+
+# Browser/Selenium profiles
+wix_dashboard_profile/
+chrome_profile/
+selenium_profile/
+user_data_dir/
+
+# Runtime/generated data
+output/
+data/FotosHs/
+data/ig_pending_media/
+data/ig_tmp/
+data/manual_publish_assets/
+data/manual_publish_backup_*/
+data/*.json
+data/*.json.*
+data/.tmp_*.json
+
+# Generated test/debug artifacts
+*_debug.html
+data/*.jpg
+data/*.jpeg
+data/*_test*.png
+data/*.png
+data/*.jpg
+data/*.jpeg
+data/*.webp
+data/*.ttf
+
+# IDE/editor local files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+desktop.ini
