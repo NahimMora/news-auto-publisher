@@ -25,11 +25,14 @@ from utils.social_queue import (
 )
 from utils.url_normalization import canonicalize_url_for_key, normalize_text_for_key
 
+from .cache_purge import purge_cache
 from .client import DUPLICATE_SOURCE_CODE, WordPressClient, WordPressError
 from .config import WordPressSettings, load_wordpress_settings
 from .image_manager import FeaturedImageManager, FeaturedMediaResult
 from .media_cache import MediaCache
 from .post_adapter import WordPressPostAdapter
+from .preview_check import PreviewChecker
+from .publish_throttle import PublishThrottle
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,8 @@ class WordPressPublisher:
         self.cache = MediaCache(self.settings.media_cache_path)
         self.adapter = WordPressPostAdapter(self.settings, openai_client=_openai_client())
         self.images = FeaturedImageManager(self.settings, self.client, self.cache)
+        self.throttle = PublishThrottle(self.settings)
+        self.preview_checker = PreviewChecker(self.settings)
         self.data_dir = self.settings.root_dir / "data"
         self.resume_path = self.data_dir / "pipeline_resume_state.json"
         self.social_history_path = self.data_dir / "noticias_facebook.json"
@@ -118,7 +123,7 @@ class WordPressPublisher:
         results: list[PublishResult] = []
         limit_reached = False
 
-        for input_path in files:
+        for file_index, input_path in enumerate(files):
             items = _load_list(input_path)
             if not items:
                 if not keep_input:
@@ -126,7 +131,7 @@ class WordPressPublisher:
                 continue
 
             terminal_in_file = 0
-            for news in items:
+            for item_index, news in enumerate(items):
                 if limit is not None and processed >= limit:
                     limit_reached = True
                     break
@@ -150,6 +155,10 @@ class WordPressPublisher:
                 else:
                     failed += 1
                     continue
+
+                is_success = result.outcome in ("created", "existing")
+                if is_success:
+                    self._post_publish_hooks(result)
 
                 terminal_in_file += 1
                 try:
@@ -189,6 +198,16 @@ class WordPressPublisher:
                         "[Queue failed] source_id=%s error=%s",
                         result.source_id,
                         exc,
+                    )
+
+                if is_success:
+                    self.throttle.record_success()
+                    has_more_pending = (
+                        item_index < len(items) - 1 or file_index < len(files) - 1
+                    )
+                    self.throttle.wait_before_next(
+                        has_more_pending=has_more_pending,
+                        is_automated=True,
                     )
 
             if (
@@ -279,6 +298,31 @@ class WordPressPublisher:
                 outcome="failed",
                 featured_media_id=image_result.media_id,
                 error=str(exc),
+            )
+
+    def _post_publish_hooks(self, result: PublishResult) -> None:
+        if not result.wordpress_post_url:
+            return
+        try:
+            purge_result = purge_cache(
+                self.settings,
+                post_id=result.wp_post_id or 0,
+                source_id=result.source_id,
+                post_url=result.wordpress_post_url,
+                home_url=self.settings.base_url,
+            )
+        except Exception as exc:
+            self.logger.warning("[Cache purge failed] source_id=%s error=%s", result.source_id, exc)
+            purge_result = None
+
+        try:
+            self.preview_checker.check(
+                result.wordpress_post_url,
+                purged=bool(purge_result and purge_result.status == "succeeded"),
+            )
+        except Exception as exc:
+            self.logger.warning(
+                "[Preview check failed] source_id=%s error=%s", result.source_id, exc
             )
 
     def _existing_result(

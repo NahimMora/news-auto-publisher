@@ -240,6 +240,40 @@ def test_duplicate_409_is_reconciled(tmp_path):
     assert len(client.create_calls) == 1
 
 
+def test_publish_pending_applies_throttle_and_optional_purge_end_to_end(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    client = _FakeClient(
+        [[], [{"id": 10, "link": "http://wp.example.test/post/dos/", "featured_media": 77}]],
+        create_result={"id": 9, "link": "http://wp.example.test/post/uno/", "featured_media": 77},
+    )
+    publisher = _publisher(tmp_path, client)
+
+    sleeps = []
+    monkeypatch.setattr(publisher.throttle, "_sleep", lambda s: sleeps.append(s))
+    purge_calls = []
+    monkeypatch.setattr(
+        "pipeline.wordpress.publisher.purge_cache",
+        lambda *a, **k: purge_calls.append(1) or type("R", (), {"status": "disabled"})(),
+    )
+
+    news_one = _news()
+    news_two = dict(_news())
+    news_two["canonical_url"] = "https://prensa.policiadesalta.gob.ar/?p=99999"
+    news_two["url"] = news_two["canonical_url"]
+
+    input_path = tmp_path / "data" / "nuevas_noticias_test.json"
+    input_path.write_text(__import__("json").dumps([news_one, news_two]), encoding="utf-8")
+
+    summary = publisher.publish_pending(keep_input=True)
+
+    assert summary.created == 1
+    assert summary.existing == 1
+    # purge runs once per successful publish (both created + existing)
+    assert len(purge_calls) == 2
+    # throttle sleeps once between item 1 and item 2, none after the last item
+    assert len(sleeps) == 1
+
+
 def test_featured_media_is_persistent_and_reused_by_hash(tmp_path):
     settings = _settings(tmp_path)
     settings.media_dir.mkdir(parents=True)
