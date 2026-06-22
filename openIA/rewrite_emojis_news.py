@@ -39,6 +39,8 @@ OPENAI_RETRY_SLEEP = int(os.getenv("OPENAI_RETRY_SLEEP", "5"))
 OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "90"))
 BATCH_SIZE = int(os.getenv("OPENAI_BATCH_SIZE", "3"))
 STATE_PATH = SCRIPT_DIR.parent / "data" / "rewrite_emojis_state.json"
+IG_POSTED_STATE_PATH = SCRIPT_DIR.parent / "data" / "ig_posted.json"
+IG_FAILED_STATE_PATH = SCRIPT_DIR.parent / "data" / "ig_failed_uploads.json"
 RETRY_AFTER_HOURS = int(os.getenv("OPENAI_RETRY_AFTER_HOURS", "24"))
 MAX_FAILURES_BEFORE_SKIP = int(os.getenv("OPENAI_MAX_FAILURES_BEFORE_SKIP", "2"))
 
@@ -161,6 +163,11 @@ def _hash_text(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def _hash_payload(payload):
+    normalized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _hash_text(normalized)
+
+
 def _load_state():
     data = load_json(str(STATE_PATH), default={})
     if not isinstance(data, dict):
@@ -176,13 +183,71 @@ def _save_state(state):
         logger.warning("No se pudo guardar estado: %s", exc)
 
 
+def _load_ig_posted_keys():
+    data = load_json(str(IG_POSTED_STATE_PATH), default={"posted": {}})
+    if not isinstance(data, dict):
+        return set()
+    posted = data.get("posted")
+    if not isinstance(posted, dict):
+        return set()
+    return set(posted.keys())
+
+
+def _load_ig_failed_keys():
+    data = load_json(str(IG_FAILED_STATE_PATH), default={"failed": {}})
+    if not isinstance(data, dict):
+        return set()
+    failed = data.get("failed")
+    if not isinstance(failed, dict):
+        return set()
+    return set(failed.keys())
+
+
+def _has_publishable_instagram_media(item):
+    image_urls = item.get("imagenes_url") or []
+    if isinstance(image_urls, str):
+        image_urls = [image_urls]
+    if any(image_urls):
+        return True
+
+    image_ids = item.get("imagenes_file_id") or []
+    if isinstance(image_ids, str):
+        image_ids = [image_ids]
+    return any(image_ids)
+
+
+def _get_pending_batch_entries(items, posted_keys=None, failed_keys=None):
+    posted_keys = posted_keys or set()
+    failed_keys = failed_keys or set()
+    pending = []
+
+    for idx, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        if not _has_publishable_instagram_media(item):
+            continue
+
+        ig_key = str(item.get("ig_key") or "").strip()
+        if ig_key and (ig_key in posted_keys or ig_key in failed_keys):
+            continue
+
+        pending.append((idx, item))
+
+    return pending
+
+
 def procesar_archivo(ruta_archivo):
+    ruta_archivo = Path(ruta_archivo).resolve()
     logger.info("Procesando: %s", ruta_archivo)
 
     with open(ruta_archivo, "r", encoding="utf-8") as f:
         data_original = f.read()
 
-    file_hash = _hash_text(data_original)
+    datos_originales = json.loads(data_original)
+    if not isinstance(datos_originales, list):
+        raise ValueError(f"Formato invalido en {ruta_archivo}: se esperaba una lista JSON")
+
+    file_hash = _hash_payload(datos_originales)
     state = _load_state()
     state_entry = state.get(str(ruta_archivo), {})
     retry_after = state_entry.get("retry_after")
@@ -190,18 +255,41 @@ def procesar_archivo(ruta_archivo):
         logger.warning("Saltando %s por retry_after", ruta_archivo)
         return
 
-    if state_entry.get("status") == "ok" and state_entry.get("last_hash") == file_hash:
+    posted_keys = _load_ig_posted_keys()
+    failed_keys = _load_ig_failed_keys()
+    pending_entries = _get_pending_batch_entries(datos_originales, posted_keys, failed_keys)
+    skipped_done = len(datos_originales) - len(pending_entries)
+
+    if not pending_entries:
+        state[str(ruta_archivo)] = {
+            "status": "skipped_no_pending",
+            "last_hash": file_hash,
+            "failures": 0,
+            "retry_after": None,
+            "updated_at": int(time.time()),
+        }
+        _save_state(state)
+        logger.info("Archivo sin pendientes reales para Instagram, se omite: %s", ruta_archivo)
+        return
+
+    if state_entry.get("status") in {"ok", "skipped_no_pending"} and state_entry.get("last_hash") == file_hash:
         logger.info("Archivo ya procesado, se omite: %s", ruta_archivo)
         return
 
-    datos_originales = json.loads(data_original)
     datos_modificados = list(datos_originales)
-    total = len(datos_originales)
+    total = len(pending_entries)
     fallos = 0
+    if skipped_done:
+        logger.info(
+            "Items omitidos por ya publicados/fallidos en Instagram: %s | pendientes a reescribir: %s",
+            skipped_done,
+            total,
+        )
 
     for start in range(0, total, BATCH_SIZE):
         end = min(start + BATCH_SIZE, total)
-        batch_original = datos_originales[start:end]
+        batch_entries = pending_entries[start:end]
+        batch_original = [item for _, item in batch_entries]
         batch_text = json.dumps(_build_batch_payload(batch_original), ensure_ascii=False)
 
         response = _call_openai(batch_text)
@@ -230,12 +318,13 @@ def procesar_archivo(ruta_archivo):
             continue
 
         batch_mod = _merge_batch(batch_original, batch_items)
-        datos_modificados[start:end] = batch_mod
+        for (original_idx, _), updated_item in zip(batch_entries, batch_mod):
+            datos_modificados[original_idx] = updated_item
         save_json(str(ruta_archivo), datos_modificados)
         logger.info("Batch %s-%s OK", start, end)
 
     status = "ok" if fallos == 0 else "partial"
-    new_hash = _hash_text(json.dumps(datos_modificados, ensure_ascii=False))
+    new_hash = _hash_payload(datos_modificados)
     failures = 0 if fallos == 0 else int(state_entry.get("failures", 0)) + 1
 
     retry_after_ts = None

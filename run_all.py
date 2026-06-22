@@ -3,6 +3,14 @@ import subprocess
 import sys
 import time
 
+try:
+    from dotenv import load_dotenv
+except Exception:
+    load_dotenv = None
+
+if load_dotenv is not None:
+    load_dotenv()
+
 DATA_PATH = os.path.join(os.getcwd(), "data")
 
 UI_PATH = os.path.join(os.getcwd(), "ui")

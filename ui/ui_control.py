@@ -54,9 +54,9 @@ class ScriptRunner:
                 "color": "#38bdf8",
             },
             {
-                "id": "wix",
-                "label": "Subir a Wix",
-                "script": os.path.join(self.base_dir, "wix", "posts_draw_wix.py"),
+                "id": "web",
+                "label": "Publicar sitio web",
+                "script": os.path.join(self.base_dir, "pipeline", "publish_web.py"),
                 "args": None,
                 "color": "#6366f1",
             },

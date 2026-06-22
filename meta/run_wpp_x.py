@@ -24,6 +24,7 @@ from utils.social_queue import (
     bootstrap_social_queue,
     compact_social_queue,
     filter_pending_for_wpp,
+    get_active_facebook_page_ids,
     load_social_queue,
     make_wpp_state_key,
 )
@@ -54,7 +55,13 @@ CONFIG = {
         config("FB_PAGE_ID_P", default=""),
         config("FB_PAGE_ID_S", default=""),
     ),
+    "fb_disabled_page_ids": tuple(
+        page_id.strip() for page_id in config("FB_DISABLED_PAGE_IDS", default="").split(",") if page_id.strip()
+    ),
 }
+CONFIG["fb_active_page_ids"] = tuple(
+    get_active_facebook_page_ids(CONFIG["fb_page_ids"], CONFIG["fb_disabled_page_ids"])
+)
 
 
 def _load_state():
@@ -115,6 +122,11 @@ def crear_driver():
             "credentials_enable_service": False,
             "profile.password_manager_enabled": False,
             "profile.default_content_setting_values.notifications": 2,
+            "session.restore_on_startup": 4,
+            "session.startup_urls": ["about:blank"],
+            "homepage": "about:blank",
+            "homepage_is_newtabpage": False,
+            "background_mode.enabled": False,
         }
         opciones.add_experimental_option("prefs", prefs)
 
@@ -122,6 +134,9 @@ def crear_driver():
         opciones.add_argument("--no-sandbox")
         opciones.add_argument("--disable-dev-shm-usage")
         opciones.add_argument("--disable-notifications")
+        opciones.add_argument("--disable-background-networking")
+        opciones.add_argument("--no-default-browser-check")
+        opciones.add_argument("--no-first-run")
         opciones.add_argument("--start-maximized")
         opciones.add_argument("--lang=es")
         opciones.add_argument(
@@ -163,7 +178,7 @@ def cargar_noticias():
     compact_social_queue(
         str(SOCIAL_QUEUE_PATH),
         str(FB_STATE_PATH),
-        CONFIG["fb_page_ids"],
+        CONFIG["fb_active_page_ids"],
         str(STATE_PATH),
         CONFIG["grupo_wpp"],
         str(X_STATE_PATH),
@@ -267,7 +282,7 @@ def publicar_wpp(driver, noticias):
     compact_social_queue(
         str(SOCIAL_QUEUE_PATH),
         str(FB_STATE_PATH),
-        CONFIG["fb_page_ids"],
+        CONFIG["fb_active_page_ids"],
         str(STATE_PATH),
         CONFIG["grupo_wpp"],
         str(X_STATE_PATH),

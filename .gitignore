@@ -48,6 +48,10 @@ output/
 data/FotosHs/
 data/ig_pending_media/
 data/ig_tmp/
+data/wordpress_media/
+data/*.sqlite3
+data/*.sqlite3-*
+data/*.jsonl
 data/manual_publish_assets/
 data/manual_publish_backup_*/
 data/*.json

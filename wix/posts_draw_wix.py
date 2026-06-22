@@ -39,7 +39,12 @@ PIPELINE_RESUME_PATH = os.path.join(DATA_PATH, "pipeline_resume_state.json")
 from utils.file_manager import load_json, save_json
 from utils.instagram_queue import load_instagram_queue, save_instagram_queue
 from utils.pipeline_resume import get_stage_entry, mark_stage_done
-from utils.social_queue import bootstrap_social_queue, load_social_queue, save_social_queue
+from utils.social_queue import (
+    bootstrap_social_queue,
+    is_valid_social_post,
+    load_social_queue,
+    save_social_queue,
+)
 from utils.url_normalization import canonicalize_url_for_key, normalize_text_for_key
 
 LOG_DIR = os.path.join(BASE_DIR, "logs")
@@ -157,6 +162,11 @@ def cargar_o_crear_json(path):
 def _normalizar_texto(texto):
     return normalize_text_for_key(texto)
 
+
+def _is_placeholder_title(value):
+    return _normalizar_texto(value) in {"sin titulo", "sin título"}
+
+
 def _make_key(publicacion):
     link = publicacion.get("source_url") or publicacion.get("link") or publicacion.get("url")
     if link:
@@ -170,6 +180,8 @@ def deduplicar_publicaciones(publicaciones):
     vistas = set()
     resultado = []
     for pub in publicaciones:
+        if not is_valid_social_post(pub):
+            continue
         key = _make_key(pub)
         if key in vistas:
             continue
@@ -210,6 +222,16 @@ def _sync_instagram_queue_item(path, queue_items, instagram_item):
 
 
 def main():
+    publish_limit = max(0, int(os.getenv("WEB_PUBLISH_LIMIT", "0") or 0))
+    keep_input = os.getenv("WEB_PUBLISH_KEEP_INPUT", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    processed_total = 0
+    limit_reached = False
+
     if not os.path.exists(DATA_PATH):
         logger.error("No existe el directorio data: %s", DATA_PATH)
         return
@@ -240,9 +262,9 @@ def main():
             logger.warning("No se pudo inicializar cliente OpenAI para categorias: %s", exc)
             openai_client = None
     elif not openai:
-        logger.warning("Libreria openai no disponible. categoryIds quedara vacio.")
+        logger.warning("Libreria openai no disponible. Se usaran heuristicas y fallback Salta.")
     else:
-        logger.warning("OPENAI_API_KEY no configurada. categoryIds quedara vacio.")
+        logger.warning("OPENAI_API_KEY no configurada. Se usaran heuristicas y fallback Salta.")
 
     pin_client = _build_pin_client()
 
@@ -265,8 +287,17 @@ def main():
         exitos_archivo = 0
 
         for post in draft_posts:
+            if publish_limit and processed_total >= publish_limit:
+                limit_reached = True
+                break
+            processed_total += 1
+
             payload = post.get("payload", {})
             titulo = post.get("source_title") or payload.get("draftPost", {}).get("title", "Sin titulo")
+            if _is_placeholder_title(titulo):
+                logger.warning("Noticia omitida antes de Wix por titulo placeholder: %r", titulo)
+                exitos_archivo += 1
+                continue
             noticia_original = dict(post.get("source_news") or {})
             raw_source_url = (
                 post.get("source_url", "")
@@ -341,6 +372,15 @@ def main():
                 "source_url": noticia_original["source_url"],
                 "source_title": titulo,
             }
+            if not is_valid_social_post(publicacion):
+                logger.warning(
+                    "Publicacion social omitida por datos invalidos: titulo=%r source_url=%r link=%r",
+                    titulo,
+                    noticia_original["source_url"],
+                    url_publicada,
+                )
+                exitos_archivo += 1
+                continue
             noticia_original["source_title"] = titulo
             noticia_original["wix_post_url"] = url_publicada
 
@@ -372,7 +412,7 @@ def main():
             historial_social_keys.add(_make_key(publicacion))
             exitos_archivo += 1
 
-        if exitos_archivo == len(draft_posts):
+        if exitos_archivo == len(draft_posts) and not keep_input and not limit_reached:
             eliminar_archivo(ruta_completa)
         else:
             logger.warning(
@@ -381,6 +421,9 @@ def main():
                 exitos_archivo,
                 len(draft_posts),
             )
+        if limit_reached:
+            logger.info("Limite web alcanzado: %s", publish_limit)
+            break
 
     publicaciones = deduplicar_publicaciones(publicaciones)
     noticias_previas = deduplicar_publicaciones(noticias_previas)

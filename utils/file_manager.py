@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import tempfile
+import time
 from datetime import datetime
 
 
@@ -85,23 +87,87 @@ def load_json(path, default=None):
     return data
 
 
+_RETRYABLE_SAVE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EBUSY}
+_RETRYABLE_SAVE_WINERRORS = {5, 32, 33}
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_retryable_save_error(exc):
+    if isinstance(exc, PermissionError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    return (
+        getattr(exc, "errno", None) in _RETRYABLE_SAVE_ERRNOS
+        or getattr(exc, "winerror", None) in _RETRYABLE_SAVE_WINERRORS
+    )
+
+
+def _remove_temp_json(path):
+    if not path or not os.path.exists(path):
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _close_fd(fd):
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def save_json(path, data):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
 
-    fd, temp_path = tempfile.mkstemp(
-        dir=directory,
-        prefix=".tmp_json_",
-        suffix=".json",
-    )
+    attempts = max(1, _env_int("JSON_SAVE_RETRIES", 5))
+    delay = max(0.0, _env_float("JSON_SAVE_RETRY_DELAY_SECONDS", 0.2))
 
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, path)
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
+    for attempt in range(1, attempts + 1):
+        fd = None
+        temp_path = None
+
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                dir=directory,
+                prefix=".tmp_json_",
+                suffix=".json",
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = None
+                json.dump(data, f, ensure_ascii=False, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, path)
+            return
+        except Exception as exc:
+            _close_fd(fd)
+            _remove_temp_json(temp_path)
+            if attempt < attempts and _is_retryable_save_error(exc):
+                print(
+                    f"[WARN] No se pudo guardar {path}: {exc}. "
+                    f"Reintento {attempt + 1}/{attempts}."
+                )
+                if delay:
+                    time.sleep(delay)
+                    delay *= 2
+                continue
+            raise

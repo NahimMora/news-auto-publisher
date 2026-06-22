@@ -4,6 +4,8 @@ from utils.social_queue import (
     filter_pending_for_facebook_page,
     filter_pending_for_wpp,
     filter_pending_for_x,
+    get_active_facebook_page_ids,
+    is_valid_social_post,
     make_facebook_state_key,
     make_wpp_state_key,
     make_x_state_key,
@@ -47,6 +49,35 @@ def test_dedupe_social_posts_replaces_stale_queue_key():
     deduped = dedupe_social_posts([item])
 
     assert deduped[0]["queue_key"] != "link:legacy"
+
+
+def test_dedupe_social_posts_skips_placeholder_titles():
+    items = [
+        {
+            "source_url": "https://www.salta.gob.ar/prensa/noticias/organismos",
+            "content": "Sin titulo\n\nNoticia: https://www.holasalta.com/post/sin-titulo",
+            "link": "https://www.holasalta.com/post/sin-titulo",
+        },
+        {
+            "source_url": "https://example.com/ok",
+            "content": "Titulo valido\n\nNoticia: https://www.holasalta.com/post/titulo-valido",
+            "link": "https://www.holasalta.com/post/titulo-valido",
+        },
+    ]
+
+    deduped = dedupe_social_posts(items)
+
+    assert len(deduped) == 1
+    assert deduped[0]["source_url"] == "https://example.com/ok"
+
+
+def test_is_valid_social_post_rejects_placeholder_title():
+    assert not is_valid_social_post(
+        {
+            "content": "Sin titulo\n\nNoticia: https://www.holasalta.com/post/sin-titulo",
+            "link": "https://www.holasalta.com/post/sin-titulo",
+        }
+    )
 
 
 def test_social_filters_accept_legacy_posted_keys():
@@ -93,6 +124,15 @@ def test_filter_pending_for_facebook_keeps_items_until_all_pages_receive_them():
         items[0]["source_url"],
         items[1]["source_url"],
     ]
+
+
+def test_get_active_facebook_page_ids_skips_disabled_and_duplicates():
+    active = get_active_facebook_page_ids(
+        ["page-a", "page-b", "page-a", "", "page-c"],
+        ["page-b"],
+    )
+
+    assert active == ["page-a", "page-c"]
 
 
 def test_filter_pending_for_facebook_page_only_returns_missing_items_for_that_page():

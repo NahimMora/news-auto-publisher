@@ -39,9 +39,9 @@ SCRIPTS = [
         "args": [],
     },
     {
-        "id": "wix",
-        "label": "Subir a Wix",
-        "script": os.path.join(BASE_DIR, "wix", "posts_draw_wix.py"),
+        "id": "web",
+        "label": "Publicar sitio web",
+        "script": os.path.join(BASE_DIR, "pipeline", "publish_web.py"),
         "args": [],
     },
     {

@@ -38,12 +38,20 @@ def build_options(profile_dir):
         "credentials_enable_service": False,
         "profile.password_manager_enabled": False,
         "profile.default_content_setting_values.notifications": 2,
+        "session.restore_on_startup": 4,
+        "session.startup_urls": ["about:blank"],
+        "homepage": "about:blank",
+        "homepage_is_newtabpage": False,
+        "background_mode.enabled": False,
     }
     opciones.add_experimental_option("prefs", prefs)
 
     opciones.add_argument("--disable-gpu")
     opciones.add_argument("--no-sandbox")
     opciones.add_argument("--disable-dev-shm-usage")
+    opciones.add_argument("--disable-background-networking")
+    opciones.add_argument("--no-default-browser-check")
+    opciones.add_argument("--no-first-run")
     opciones.add_argument("--start-maximized")
     opciones.add_argument(
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

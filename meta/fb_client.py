@@ -16,6 +16,7 @@ from utils.social_queue import (
     compact_social_queue,
     filter_pending_for_facebook,
     filter_pending_for_facebook_page,
+    get_active_facebook_page_ids,
     load_social_queue,
     make_facebook_state_key,
 )
@@ -24,6 +25,8 @@ from utils.pipeline_resume import mark_stage_done
 
 PAGE_ID_P = config("FB_PAGE_ID_P")
 PAGE_ID_S = config("FB_PAGE_ID_S")
+DISABLED_PAGE_IDS = [page_id.strip() for page_id in config("FB_DISABLED_PAGE_IDS", default="").split(",") if page_id.strip()]
+ACTIVE_PAGE_IDS = get_active_facebook_page_ids([PAGE_ID_P, PAGE_ID_S], DISABLED_PAGE_IDS)
 
 DATA_PATH = os.path.join(BASE_DIR, "data")
 STATE_PATH = os.path.join(DATA_PATH, "fb_posted.json")
@@ -93,15 +96,6 @@ def publicar_en_pagina(page_id, publicaciones, state):
                 message=content,
                 link=link,
             )
-            print(f"Publicado correctamente: {link}")
-            state["posted"][state_key] = int(time.time())
-            _save_state(state)
-            mark_stage_done(
-                PIPELINE_RESUME_PATH,
-                pub,
-                f"facebook_done:{page_id}",
-                {"page_id": str(page_id), "link": link},
-            )
         except Exception as e:
             print(f"Error publicando {link}: {e}")
             if _is_temporary_block_error(e):
@@ -112,6 +106,28 @@ def publicar_en_pagina(page_id, publicaciones, state):
                     f"Se detiene esta corrida y se reintentara tras {TEMP_BLOCK_BACKOFF_SECONDS}s."
                 )
                 break
+        else:
+            print(f"Publicado correctamente: {link}")
+            state["posted"][state_key] = int(time.time())
+            try:
+                _save_state(state)
+            except Exception as e:
+                print(
+                    f"Publicado en Facebook, pero fallo el guardado de estado "
+                    f"fb_posted para {link}: {e}"
+                )
+            try:
+                mark_stage_done(
+                    PIPELINE_RESUME_PATH,
+                    pub,
+                    f"facebook_done:{page_id}",
+                    {"page_id": str(page_id), "link": link},
+                )
+            except Exception as e:
+                print(
+                    f"Publicado en Facebook, pero fallo el checkpoint "
+                    f"pipeline_resume para {link}: {e}"
+                )
 
         print("Esperando 30 segundos antes de la siguiente publicacion...")
         time.sleep(30)
@@ -123,7 +139,7 @@ if __name__ == "__main__":
     compact_social_queue(
         SOCIAL_QUEUE_PATH,
         STATE_PATH,
-        [PAGE_ID_P, PAGE_ID_S],
+        ACTIVE_PAGE_IDS,
         WPP_STATE_PATH,
         WPP_GROUP_NAME,
         X_STATE_PATH,
@@ -131,7 +147,14 @@ if __name__ == "__main__":
 
     state = _load_state()
     queue = load_social_queue(SOCIAL_QUEUE_PATH)
-    publicaciones = filter_pending_for_facebook(queue, state, [PAGE_ID_P, PAGE_ID_S])
+    publicaciones = filter_pending_for_facebook(queue, state, ACTIVE_PAGE_IDS)
+
+    if DISABLED_PAGE_IDS:
+        print(f"Paginas de Facebook deshabilitadas para publicar: {', '.join(DISABLED_PAGE_IDS)}")
+
+    if not ACTIVE_PAGE_IDS:
+        print("No hay paginas activas de Facebook para publicar.")
+        sys.exit(0)
 
     if not publicaciones:
         print("No hay publicaciones pendientes para Facebook.")
@@ -139,27 +162,33 @@ if __name__ == "__main__":
 
     publicaciones_p = filter_pending_for_facebook_page(publicaciones, state, PAGE_ID_P)
     publicaciones_s = filter_pending_for_facebook_page(publicaciones, state, PAGE_ID_S)
+    label_p = "DISABLED" if PAGE_ID_P in DISABLED_PAGE_IDS else str(len(publicaciones_p))
+    label_s = "DISABLED" if PAGE_ID_S in DISABLED_PAGE_IDS else str(len(publicaciones_s))
 
     print(
         "Publicaciones pendientes para Facebook: "
-        f"{len(publicaciones)} | Pagina {PAGE_ID_P}: {len(publicaciones_p)} | "
-        f"Pagina {PAGE_ID_S}: {len(publicaciones_s)}"
+        f"{len(publicaciones)} | Pagina {PAGE_ID_P}: {label_p} | "
+        f"Pagina {PAGE_ID_S}: {label_s}"
     )
 
-    if publicaciones_p:
+    if PAGE_ID_P in ACTIVE_PAGE_IDS and publicaciones_p:
         publicar_en_pagina(PAGE_ID_P, publicaciones_p, state)
+    elif PAGE_ID_P in DISABLED_PAGE_IDS:
+        print(f"Pagina {PAGE_ID_P} deshabilitada. Se omite su publicacion.")
     else:
         print(f"No hay publicaciones pendientes para la pagina {PAGE_ID_P}.")
 
-    if publicaciones_s:
+    if PAGE_ID_S in ACTIVE_PAGE_IDS and publicaciones_s:
         publicar_en_pagina(PAGE_ID_S, publicaciones_s, state)
+    elif PAGE_ID_S in DISABLED_PAGE_IDS:
+        print(f"Pagina {PAGE_ID_S} deshabilitada. Se omite su publicacion.")
     else:
         print(f"No hay publicaciones pendientes para la pagina {PAGE_ID_S}.")
 
     compact_social_queue(
         SOCIAL_QUEUE_PATH,
         STATE_PATH,
-        [PAGE_ID_P, PAGE_ID_S],
+        ACTIVE_PAGE_IDS,
         WPP_STATE_PATH,
         WPP_GROUP_NAME,
         X_STATE_PATH,

@@ -14,7 +14,14 @@ def make_resume_item_key(item):
     if not isinstance(item, dict):
         item = {"value": item}
 
-    for field in ("source_url", "canonical_url", "url", "link", "wix_post_url"):
+    for field in (
+        "source_url",
+        "canonical_url",
+        "url",
+        "link",
+        "wordpress_post_url",
+        "wix_post_url",
+    ):
         value = canonicalize_url_for_key(item.get(field))
         if value:
             return "url:" + hashlib.sha1(value.encode("utf-8")).hexdigest()
@@ -37,7 +44,14 @@ def _make_legacy_resume_item_key(item):
     if not isinstance(item, dict):
         item = {"value": item}
 
-    for field in ("source_url", "canonical_url", "url", "link", "wix_post_url"):
+    for field in (
+        "source_url",
+        "canonical_url",
+        "url",
+        "link",
+        "wordpress_post_url",
+        "wix_post_url",
+    ):
         value = normalize_text(item.get(field))
         if value:
             return "url:" + hashlib.sha1(value.encode("utf-8")).hexdigest()
@@ -50,7 +64,14 @@ def _canonical_url_values(item):
         return []
 
     values = []
-    for field in ("source_url", "canonical_url", "url", "link", "wix_post_url"):
+    for field in (
+        "source_url",
+        "canonical_url",
+        "url",
+        "link",
+        "wordpress_post_url",
+        "wix_post_url",
+    ):
         value = canonicalize_url_for_key(item.get(field))
         if value:
             values.append(value)
@@ -120,7 +141,17 @@ def _merge_entries(*entries):
         updated_at = int(entry.get("updated_at") or 0)
         latest_updated_at = max(latest_updated_at, updated_at)
 
-        for field in ("source_url", "canonical_url", "url", "link", "source_title", "titulo", "wix_post_url"):
+        for field in (
+            "source_url",
+            "canonical_url",
+            "url",
+            "link",
+            "source_title",
+            "titulo",
+            "source_id",
+            "wordpress_post_url",
+            "wix_post_url",
+        ):
             value = entry.get(field)
             if value and not merged.get(field):
                 merged[field] = value
@@ -196,7 +227,17 @@ def mark_stage_done(path, item, stage, metadata=None):
     entry["item_key"] = item_key
     entry["updated_at"] = now
 
-    for field in ("source_url", "canonical_url", "url", "link", "source_title", "titulo", "wix_post_url"):
+    for field in (
+        "source_url",
+        "canonical_url",
+        "url",
+        "link",
+        "source_title",
+        "titulo",
+        "source_id",
+        "wordpress_post_url",
+        "wix_post_url",
+    ):
         value = item.get(field) if isinstance(item, dict) else None
         if value and not entry.get(field):
             entry[field] = value

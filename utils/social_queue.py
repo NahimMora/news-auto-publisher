@@ -17,6 +17,39 @@ def _content_seed(item):
     return item.get("content") or item.get("post") or item.get("mensaje") or ""
 
 
+def _title_seed(item):
+    content = str(_content_seed(item) or "").strip()
+    if content:
+        return content.splitlines()[0].strip()
+    return str(item.get("source_title") or item.get("titulo") or "").strip()
+
+
+def _is_placeholder_title(title):
+    normalized = normalize_text(title)
+    return normalized in {"sin titulo", "sin título"}
+
+
+def is_valid_social_post(item):
+    if not isinstance(item, dict):
+        return False
+
+    content = str(_content_seed(item) or "").strip()
+    link = str(item.get("link") or "").strip()
+    url_seed = str(_link_seed(item) or "").strip()
+
+    if not content:
+        return False
+    if not link and not url_seed:
+        return False
+    if link and not link.startswith(("http://", "https://")):
+        return False
+    if url_seed and not url_seed.startswith(("http://", "https://")):
+        return False
+    if _is_placeholder_title(_title_seed(item)):
+        return False
+    return True
+
+
 def make_social_post_key(item):
     link = _link_seed(item)
     if link:
@@ -77,7 +110,7 @@ def dedupe_social_posts(items):
     result = []
 
     for item in items or []:
-        if not isinstance(item, dict):
+        if not is_valid_social_post(item):
             continue
 
         dedupe_key = make_social_post_key(item) or item.get("queue_key")
@@ -90,6 +123,22 @@ def dedupe_social_posts(items):
         seen.add(dedupe_key)
 
     return result
+
+
+def upsert_social_post(items, item):
+    if not is_valid_social_post(item):
+        return dedupe_social_posts(items)
+
+    item_keys = set(_social_post_key_candidates(item))
+    retained = []
+    for existing in items or []:
+        if not isinstance(existing, dict):
+            continue
+        if item_keys.intersection(_social_post_key_candidates(existing)):
+            continue
+        retained.append(existing)
+    retained.append(item)
+    return dedupe_social_posts(retained)
 
 
 def load_social_queue(path):
@@ -122,8 +171,25 @@ def bootstrap_social_queue(queue_path, legacy_history_path=None, seed_from_legac
     return []
 
 
+def get_active_facebook_page_ids(page_ids, disabled_page_ids=None):
+    disabled = {
+        str(page_id).strip()
+        for page_id in (disabled_page_ids or [])
+        if str(page_id).strip()
+    }
+    active = []
+
+    for page_id in page_ids or []:
+        normalized = str(page_id).strip()
+        if not normalized or normalized in disabled or normalized in active:
+            continue
+        active.append(normalized)
+
+    return active
+
+
 def has_facebook_delivery(item, posted, page_ids):
-    active_page_ids = [str(page_id).strip() for page_id in page_ids if str(page_id).strip()]
+    active_page_ids = get_active_facebook_page_ids(page_ids)
     if not active_page_ids:
         return False
 
@@ -148,7 +214,7 @@ def load_posted_state(path):
 
 
 def filter_pending_for_facebook(items, state, page_ids):
-    active_page_ids = [str(page_id).strip() for page_id in page_ids if str(page_id).strip()]
+    active_page_ids = get_active_facebook_page_ids(page_ids)
     if not active_page_ids:
         return []
 
@@ -192,7 +258,7 @@ def filter_pending_for_x(items, state):
 
 
 def prune_fully_dispatched_posts(items, fb_state, page_ids, wpp_state, group_name, x_state):
-    active_page_ids = [str(page_id).strip() for page_id in page_ids if str(page_id).strip()]
+    active_page_ids = get_active_facebook_page_ids(page_ids)
     fb_posted = fb_state.get("posted", {})
     wpp_posted = wpp_state.get("posted", {})
     x_posted = x_state.get("posted", {})

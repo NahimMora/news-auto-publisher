@@ -10,7 +10,18 @@ def sanitize_filename(name):
     return name
 
 
-def process_image(url_or_path, filename, folder, target_width=700, max_width=1080):
+def process_image(
+    url_or_path,
+    filename,
+    folder,
+    target_width=700,
+    max_width=1080,
+    session=None,
+    timeout=10,
+    headers=None,
+    verify=False,
+    image_bytes=None,
+):
     """
     Descarga o abre una imagen, garantiza que tenga al menos 'target_width' de ancho,
     la redimensiona si excede max_width y la guarda como JPEG.
@@ -26,8 +37,17 @@ def process_image(url_or_path, filename, folder, target_width=700, max_width=108
     output_path = os.path.join(folder, filename)
 
     try:
-        if str(url_or_path).startswith("http"):
-            resp = requests.get(url_or_path, verify=False, timeout=10)
+        if image_bytes is not None:
+            img = Image.open(BytesIO(image_bytes))
+        elif str(url_or_path).startswith("http"):
+            requester = session.get if session is not None else requests.get
+            request_kwargs = {
+                "verify": verify,
+                "timeout": timeout,
+            }
+            if headers:
+                request_kwargs["headers"] = headers
+            resp = requester(url_or_path, **request_kwargs)
             resp.raise_for_status()
             img = Image.open(BytesIO(resp.content))
         else:

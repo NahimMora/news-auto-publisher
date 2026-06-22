@@ -14,6 +14,7 @@ from wix.token_manager import get_access_token
 from utils.file_manager import load_json, save_json
 from utils.instagram_queue import list_instagram_json_files
 from utils.logging_setup import configure_logger
+from pipeline.media_store import TemporaryMediaStore
 
 BASE_PATH = os.path.join(BASE_DIR, "data")
 POSTED_STATE_PATH = os.path.join(BASE_PATH, "ig_posted.json")
@@ -128,6 +129,7 @@ def main():
     cleaner_state = _load_state(CLEANER_STATE_PATH, "cleaned_posts")
     posted_keys = set(posted_state.get("posted", {}).keys())
     cleaned_posts = cleaner_state.setdefault("cleaned_posts", {})
+    temporary_store = TemporaryMediaStore()
 
     file_posts = {}
     file_ids = []
@@ -157,11 +159,16 @@ def main():
             if ig_key in cleaned_posts:
                 continue
 
+            temporary_store.register_metadata(
+                ig_key,
+                post.get("temporary_media") or [],
+            )
+
             post_file_ids = [fid for fid in post.get("imagenes_file_id", []) if fid]
             if post_file_ids:
                 file_ids.extend(post_file_ids)
                 cleaned_after_delete.add(ig_key)
-            else:
+            elif not temporary_store.has_temporary_media(ig_key):
                 cleaned_without_media.add(ig_key)
 
     for ig_key in cleaned_without_media:
@@ -198,6 +205,23 @@ def main():
         timestamp = int(time.time())
         for ig_key in cleaned_after_delete:
             cleaned_posts[ig_key] = timestamp
+
+    temporary_cleanup = temporary_store.cleanup_confirmed(posted_keys)
+    if temporary_cleanup["failed"]:
+        logger.warning(
+            "Limpieza temporal WordPress/Wix pendiente: deleted=%s failed=%s",
+            temporary_cleanup["deleted"],
+            temporary_cleanup["failed"],
+        )
+    else:
+        logger.info(
+            "Limpieza temporal ledger completada: deleted=%s",
+            temporary_cleanup["deleted"],
+        )
+
+    for ig_key in posted_keys:
+        if temporary_store.is_cleanup_complete(ig_key):
+            cleaned_posts[ig_key] = int(time.time())
 
     _save_state(CLEANER_STATE_PATH, cleaner_state)
 

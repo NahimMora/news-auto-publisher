@@ -7,6 +7,7 @@ except Exception:
     pass
 
 from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import InvalidSessionIdException, WebDriverException
 import os
 import time
 import random
@@ -27,6 +28,7 @@ from utils.social_queue import (
     bootstrap_social_queue,
     compact_social_queue,
     filter_pending_for_x,
+    get_active_facebook_page_ids,
     load_social_queue,
     make_x_state_key,
 )
@@ -53,7 +55,13 @@ CONFIG = {
         config("FB_PAGE_ID_P", default=""),
         config("FB_PAGE_ID_S", default=""),
     ),
+    "fb_disabled_page_ids": tuple(
+        page_id.strip() for page_id in config("FB_DISABLED_PAGE_IDS", default="").split(",") if page_id.strip()
+    ),
 }
+CONFIG["fb_active_page_ids"] = tuple(
+    get_active_facebook_page_ids(CONFIG["fb_page_ids"], CONFIG["fb_disabled_page_ids"])
+)
 
 
 def _load_state():
@@ -85,6 +93,11 @@ def crear_driver():
             "credentials_enable_service": False,
             "profile.password_manager_enabled": False,
             "profile.default_content_setting_values.notifications": 2,
+            "session.restore_on_startup": 4,
+            "session.startup_urls": ["about:blank"],
+            "homepage": "about:blank",
+            "homepage_is_newtabpage": False,
+            "background_mode.enabled": False,
         }
         opciones.add_experimental_option("prefs", prefs)
 
@@ -92,6 +105,9 @@ def crear_driver():
         opciones.add_argument("--no-sandbox")
         opciones.add_argument("--disable-dev-shm-usage")
         opciones.add_argument("--disable-notifications")
+        opciones.add_argument("--disable-background-networking")
+        opciones.add_argument("--no-default-browser-check")
+        opciones.add_argument("--no-first-run")
         opciones.add_argument("--start-maximized")
         opciones.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
@@ -124,7 +140,7 @@ def cargar_noticias():
     compact_social_queue(
         str(SOCIAL_QUEUE_PATH),
         str(FB_STATE_PATH),
-        CONFIG["fb_page_ids"],
+        CONFIG["fb_active_page_ids"],
         str(WPP_STATE_PATH),
         CONFIG["grupo_wpp"],
         str(STATE_PATH),
@@ -146,24 +162,50 @@ def pausa_aleatoria(min_seg, max_seg):
     time.sleep(pausa)
 
 
-def publicar_x(driver, noticias):
-    x = XClient(driver)
+def _driver_session_alive(driver):
+    if driver is None:
+        return False
+    try:
+        _ = driver.current_url
+        return True
+    except (InvalidSessionIdException, WebDriverException):
+        return False
 
+
+def _recreate_driver(driver):
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    print("Sesion de navegador cerrada o invalida. Reiniciando Chrome...")
+    nuevo_driver = crear_driver()
+    time.sleep(2)
+    return nuevo_driver
+
+
+def publicar_x(driver, noticias):
     print("Iniciando X (Twitter)")
 
     x_iniciado = False
     for intento in range(3):
+        if not _driver_session_alive(driver):
+            driver = _recreate_driver(driver)
+
+        x = XClient(driver)
         print(f"Intento {intento + 1}/3 conectando a X...")
         if x.iniciar():
             x_iniciado = True
             break
+        if not _driver_session_alive(driver):
+            print("El navegador se cerro durante el inicio de X.")
         if intento < 2:
             print("Reintentando en 5 segundos...")
             time.sleep(5)
 
     if not x_iniciado:
         print("No se pudo iniciar X despues de 3 intentos")
-        return False
+        return driver, False
 
     print("Total de noticias pendientes:", len(noticias))
     state = _load_state()
@@ -218,7 +260,7 @@ def publicar_x(driver, noticias):
     compact_social_queue(
         str(SOCIAL_QUEUE_PATH),
         str(FB_STATE_PATH),
-        CONFIG["fb_page_ids"],
+        CONFIG["fb_active_page_ids"],
         str(WPP_STATE_PATH),
         CONFIG["grupo_wpp"],
         str(STATE_PATH),
@@ -226,7 +268,7 @@ def publicar_x(driver, noticias):
 
     print("Proceso completado.")
     print("Total publicado:", exitos)
-    return errores == 0
+    return driver, errores == 0
 
 
 if __name__ == "__main__":
@@ -245,7 +287,8 @@ if __name__ == "__main__":
         driver = crear_driver()
         time.sleep(2)
 
-        if not publicar_x(driver, noticias):
+        driver, ok = publicar_x(driver, noticias)
+        if not ok:
             exit_code = 1
 
     except Exception as e:

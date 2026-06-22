@@ -9,6 +9,21 @@ def test_canonicalize_salta_gob_news_uses_numeric_id():
     assert canonicalize_url_for_key(first) == "https://www.salta.gob.ar/prensa/noticias/107360"
 
 
+def test_canonicalize_salta_gob_non_article_pages_are_not_collapsed_to_fake_ids():
+    assert (
+        canonicalize_url_for_key("https://www.salta.gob.ar/prensa/noticias/organismos")
+        == "https://www.salta.gob.ar/prensa/noticias/organismos"
+    )
+    assert (
+        canonicalize_url_for_key("https://www.salta.gob.ar/prensa/noticias/seccion-informes-especiales-8")
+        == "https://www.salta.gob.ar/prensa/noticias/seccion-informes-especiales-8"
+    )
+    assert (
+        canonicalize_url_for_key("https://www.salta.gob.ar/prensa/noticias/organismos/gobernacion-1")
+        == "https://www.salta.gob.ar/prensa/noticias/organismos/gobernacion-1"
+    )
+
+
 def test_canonicalize_prensa_policia_keeps_post_id_only():
     raw = "https://prensa.policiadesalta.gob.ar/?p=7757&utm_source=foo"
 

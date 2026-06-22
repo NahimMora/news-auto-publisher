@@ -54,6 +54,22 @@ def dedupe_instagram_items(items):
     return result
 
 
+def upsert_instagram_item(items, item):
+    if not isinstance(item, dict):
+        return dedupe_instagram_items(items)
+
+    item_key = make_instagram_source_key(item)
+    retained = []
+    for existing in items or []:
+        if not isinstance(existing, dict):
+            continue
+        if make_instagram_source_key(existing) == item_key:
+            continue
+        retained.append(existing)
+    retained.append(item)
+    return dedupe_instagram_items(retained)
+
+
 def load_instagram_queue(path):
     data = load_json(path, default=[])
     if not isinstance(data, list):

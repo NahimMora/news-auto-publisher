@@ -12,6 +12,12 @@ TRACKING_QUERY_KEYS = {
     "mc_eid",
 }
 
+SALTAGOB_NEWS_PREFIX = "/prensa/noticias/"
+SALTAGOB_NON_ARTICLE_PREFIXES = (
+    "seccion-",
+    "organismos",
+)
+
 
 def normalize_text_for_key(value):
     return " ".join(str(value or "").strip().lower().split())
@@ -35,13 +41,10 @@ def canonicalize_url_for_key(value):
     query_pairs = _strip_tracking_query(parsed.query)
     query = urlencode(query_pairs, doseq=True)
 
-    if netloc.endswith("salta.gob.ar") and "/prensa/noticias/" in path.lower():
-        match = re.search(r"-(\d+)$", path)
-        if match:
-            return f"{scheme}://{netloc}/prensa/noticias/{match.group(1)}"
-        match = re.fullmatch(r"/prensa/noticias/(\d+)", path, flags=re.IGNORECASE)
-        if match:
-            return f"{scheme}://{netloc}/prensa/noticias/{match.group(1)}"
+    if netloc.endswith("salta.gob.ar"):
+        saltagob_key = _canonicalize_saltagob_news_path(path)
+        if saltagob_key:
+            return f"{scheme}://{netloc}{saltagob_key}"
 
     if netloc == "prensa.policiadesalta.gob.ar":
         params = parse_qs(query, keep_blank_values=False)
@@ -68,3 +71,24 @@ def _strip_tracking_query(query):
             continue
         pairs.append((key, value))
     return pairs
+
+
+def _canonicalize_saltagob_news_path(path):
+    lowered_path = (path or "").lower()
+    if not lowered_path.startswith(SALTAGOB_NEWS_PREFIX):
+        return ""
+
+    slug = lowered_path[len(SALTAGOB_NEWS_PREFIX):].strip("/")
+    if not slug or "/" in slug:
+        return ""
+    if any(slug.startswith(prefix) for prefix in SALTAGOB_NON_ARTICLE_PREFIXES):
+        return ""
+
+    if slug.isdigit():
+        return f"{SALTAGOB_NEWS_PREFIX}{slug}".rstrip("/")
+
+    match = re.fullmatch(r".+-(\d+)", slug)
+    if match:
+        return f"{SALTAGOB_NEWS_PREFIX}{match.group(1)}".rstrip("/")
+
+    return ""

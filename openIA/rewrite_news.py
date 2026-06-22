@@ -37,6 +37,9 @@ OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "60"))
 
 SESSION = requests.Session()
 
+MAX_TITLE_CHARS = 100
+MAX_LOCALITY_HASHTAGS = 1
+
 LOCALITY_RULES = [
     {"hashtag": "#RosarioDeLaFrontera", "aliases": ["Rosario de la Frontera"]},
     {"hashtag": "#RosarioDeLerma", "aliases": ["Rosario de Lerma"]},
@@ -90,14 +93,17 @@ REGLAS ABSOLUTAS:
 - No mencionar armas si no estan en el original
 - No uses signos de exclamacion, mejor usa :
 - Asegurate de respetar donde van las mayusculas
-- Si aparece una o mas localidades, sus hashtags deben ir SIEMPRE al comienzo del titulo
+- Maximo un hashtag de localidad por titulo
+- Usa hashtag solo si hay una unica localidad clara y central en la noticia
+- Si la nota menciona varias localidades, operativos provinciales o una lista de lugares, no uses hashtags
 - Nunca dejes hashtags de localidad al final del titulo
 - No repitas la localidad en formato texto al inicio si ya esta marcada con hashtag
 - Formato correcto: "#Capital Detenido en Villa Lavalle por robo"
 - Formato incorrecto: "Detenido en Villa Lavalle por robo #Capital"
 - Formato incorrecto: "Cafayate: Detienen a dos hombres con droga #Cafayate"
+- Formato incorrecto: "#Capital #Oran #Metan Operativo provincial con demorados"
 
-HASHTAGS DE LOCALIDADES (obligatorio si aparece en el contenido):
+HASHTAGS DE LOCALIDADES (usa como maximo uno, solo si corresponde):
 - Oran -> #Oran
 - Tartagal -> #Tartagal
 - Rosario de la Frontera -> #RosarioDeLaFrontera
@@ -127,8 +133,9 @@ HASHTAGS DE LOCALIDADES (obligatorio si aparece en el contenido):
 - Colonia Santa Rosa -> #ColoniaSantaRosa
 - San Antonio de los Cobres -> #SanAntonioDeLosCobres
 
-Maximo 12 palabras. Impactante pero veraz.
-Si hay mas de una localidad relevante, coloca todos los hashtags al comienzo y en el orden en que aparecen.
+Maximo 100 caracteres en total, incluyendo el hashtag si corresponde.
+No cortes frases: redacta un titulo breve, natural y completo.
+Si hay mas de una localidad relevante, redacta sin hashtags.
 Formato de respuesta: {"titulo": "tu titulo con hashtags"}.
 """
 
@@ -163,6 +170,31 @@ def _find_locality_hashtags(*texts):
 
     matches.sort(key=lambda item: item[0])
     return [hashtag for _, hashtag in matches]
+
+
+def _find_known_hashtags_in_title(title):
+    known_hashtags = set(LOCALITY_ALIASES_BY_HASHTAG)
+    matches = []
+    for hashtag in re.findall(r"#[A-Za-z0-9_]+", title or ""):
+        if hashtag in known_hashtags and hashtag not in matches:
+            matches.append(hashtag)
+    return matches
+
+
+def _select_locality_hashtags(title, titulo_original="", primer_parrafo=""):
+    matches = []
+    for hashtag in _find_known_hashtags_in_title(title) + _find_locality_hashtags(
+        titulo_original,
+        primer_parrafo,
+        title,
+    ):
+        if hashtag not in matches:
+            matches.append(hashtag)
+
+    if len(matches) != 1:
+        return []
+
+    return matches[:MAX_LOCALITY_HASHTAGS]
 
 
 def _strip_all_hashtags(title):
@@ -202,7 +234,7 @@ def _clean_title_text(title):
 
 
 def _normalize_locality_title(title, titulo_original="", primer_parrafo=""):
-    hashtags = _find_locality_hashtags(titulo_original, primer_parrafo, title)
+    hashtags = _select_locality_hashtags(title, titulo_original, primer_parrafo)
 
     cleaned_title = _strip_all_hashtags(title)
     cleaned_title = _strip_leading_locality_label(cleaned_title)
@@ -217,6 +249,59 @@ def _normalize_locality_title(title, titulo_original="", primer_parrafo=""):
     if prefix:
         return prefix
     return cleaned_title or (title or "").strip()
+
+
+def _title_within_limit(title):
+    return len(title or "") <= MAX_TITLE_CHARS
+
+
+def _shorten_title_with_openai(title, titulo_original, primer_parrafo):
+    contexto = (
+        f"Titulo actual: {title}\n"
+        f"Titulo original: {titulo_original}\n"
+        f"Primer parrafo: {primer_parrafo}"
+    )
+    payload = {
+        "model": MODEL,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": "Sos un editor de titulos policiales. Responde siempre con JSON valido.",
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Reescribi el titulo en maximo {MAX_TITLE_CHARS} caracteres.\n"
+                    "Debe quedar como una frase completa, natural y veridica.\n"
+                    "No lo acortes cortando el final de la frase.\n"
+                    "Mantene como maximo un hashtag de localidad al comienzo, solo si corresponde.\n"
+                    'Formato de respuesta: {"titulo": "titulo corregido"}.\n\n'
+                    f"CONTENIDO:\n{contexto}"
+                ),
+            },
+        ],
+        "temperature": 0.2,
+        "max_tokens": 80,
+    }
+
+    data = _request_openai(payload)
+    if not data:
+        return title
+
+    try:
+        content = data["choices"][0]["message"]["content"].strip()
+        resultado = json.loads(content)
+        candidate = _normalize_locality_title(resultado.get("titulo", ""), titulo_original, primer_parrafo)
+    except Exception as exc:
+        logger.warning("Error parseando titulo corto: %s", exc)
+        return title
+
+    if _title_within_limit(candidate):
+        return candidate
+
+    logger.warning("Titulo corto aun excede %s caracteres: %r", MAX_TITLE_CHARS, candidate)
+    return title
 
 
 def estimar_costos(num_noticias):
@@ -310,18 +395,24 @@ def call_openai_safe(titulo_original, primer_parrafo):
     data = _request_openai(payload)
     if not data:
         logger.error("Fallo OpenAI, se mantiene titulo original")
-        return _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
+        normalized = _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
+        return _shorten_title_with_openai(normalized, titulo_original, primer_parrafo)
 
     try:
         content = data["choices"][0]["message"]["content"].strip()
         resultado = json.loads(content)
         if "titulo" not in resultado:
             logger.warning("JSON sin campo 'titulo'")
-            return _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
-        return _normalize_locality_title(resultado["titulo"], titulo_original, primer_parrafo)
+            normalized = _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
+        else:
+            normalized = _normalize_locality_title(resultado["titulo"], titulo_original, primer_parrafo)
     except Exception as exc:
         logger.warning("Error parseando respuesta: %s", exc)
-        return _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
+        normalized = _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
+
+    if not _title_within_limit(normalized):
+        return _shorten_title_with_openai(normalized, titulo_original, primer_parrafo)
+    return normalized
 
 
 def procesar_archivo(ruta):

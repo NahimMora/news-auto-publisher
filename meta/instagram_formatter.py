@@ -10,8 +10,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from wix.upload_image_wixcopy import upload_image_wix
-from wix.token_manager import get_access_token
+from pipeline.media_store import TemporaryMediaStore
 from utils.image_processor import (
     normalize_for_instagram_blur,
     normalize_for_instagram_pink_card,
@@ -38,8 +37,8 @@ LOG_PATH = os.path.join(LOG_DIR, "instagram_formatter.log")
 
 logger = configure_logger(__name__, LOG_PATH)
 
-UPLOAD_RETRY_COUNT = int(os.getenv("WIX_UPLOAD_RETRY_COUNT", "3"))
-UPLOAD_RETRY_SLEEP = int(os.getenv("WIX_UPLOAD_RETRY_SLEEP", "3"))
+UPLOAD_RETRY_COUNT = int(os.getenv("IG_TEMP_UPLOAD_RETRY_COUNT", os.getenv("WIX_UPLOAD_RETRY_COUNT", "3")))
+UPLOAD_RETRY_SLEEP = int(os.getenv("IG_TEMP_UPLOAD_RETRY_SLEEP", os.getenv("WIX_UPLOAD_RETRY_SLEEP", "3")))
 STATE_PATH = os.path.join(BASE_PATH, "instagram_formatter_state.json")
 QUEUE_PATH = os.path.join(BASE_PATH, "noticias_instagram_queue.json")
 REPROCESS_ALL = os.getenv("IG_FORMATTER_REPROCESS_ALL", "0") == "1"
@@ -108,14 +107,18 @@ def eliminar_ultimo_archivo(prefijo):
         logger.warning("No se pudo eliminar %s: %s", archivo_reciente, e)
 
 
-def _upload_with_retry(img_path, nombre, auth_token):
+def _upload_with_retry(img_path, nombre, ig_key, media_store):
     for attempt in range(1, UPLOAD_RETRY_COUNT + 1):
         try:
-            return upload_image_wix(img_path, nombre, auth_token)
+            return media_store.upload(
+                img_path,
+                file_name=nombre,
+                ig_key=ig_key,
+            )
         except Exception as exc:
             logger.warning("Upload fallido %s/%s: %s", attempt, UPLOAD_RETRY_COUNT, exc)
             time.sleep(UPLOAD_RETRY_SLEEP)
-    return None, None, None
+    return None
 
 
 def _dedupe_instagram_posts(posts):
@@ -134,9 +137,19 @@ def _dedupe_instagram_posts(posts):
     return result
 
 
-def _build_instagram_post(noticia, auth_token):
+def _build_instagram_post(noticia, media_store):
     titulo = noticia.get("titulo") or noticia.get("source_title") or ""
     titulo = titulo.strip()
+    wordpress_post_url = (
+        noticia.get("wordpress_post_url")
+        or noticia.get("link")
+        or ""
+    ).strip()
+    full_story_text = (
+        f"Noticia completa: {wordpress_post_url}"
+        if wordpress_post_url
+        else "Noticia completa en www.HolaSalta.com"
+    )
 
     parrafos = []
     for p in noticia.get("parrafos", []):
@@ -161,15 +174,20 @@ def _build_instagram_post(noticia, auth_token):
         candidato = bloque if texto_completo == "" else texto_completo + "\n\n" + bloque
         if len(candidato) > LIMITE:
             if texto_completo == "":
-                texto_truncado = bloque[:LIMITE].rstrip()
-                texto_completo = texto_truncado + "\n\nNoticia completa en www.HolaSalta.com"
+                available = max(0, LIMITE - len(full_story_text) - 2)
+                texto_truncado = bloque[:available].rstrip()
+                texto_completo = texto_truncado + "\n\n" + full_story_text
             else:
-                texto_completo = texto_completo + "\n\nNoticia completa en www.HolaSalta.com"
+                available = max(0, LIMITE - len(full_story_text) - 2)
+                texto_completo = texto_completo[:available].rstrip() + "\n\n" + full_story_text
             break
         texto_completo = candidato
 
     if texto_completo == "":
-        texto_completo = "Noticia completa en www.HolaSalta.com"
+        texto_completo = full_story_text
+    elif wordpress_post_url and full_story_text not in texto_completo:
+        available = max(0, LIMITE - len(full_story_text) - 2)
+        texto_completo = texto_completo[:available].rstrip() + "\n\n" + full_story_text
 
     imagenes_locales = []
     if noticia.get("imagen_optimizada"):
@@ -195,8 +213,13 @@ def _build_instagram_post(noticia, auth_token):
             if local_path:
                 imagenes_locales.append(local_path)
 
+    source_link = noticia.get("source_url") or noticia.get("url") or noticia.get("link", "")
+    key_seed = canonicalize_url_for_key(source_link) or f"{source_link}|{titulo}"
+    ig_key = hashlib.sha1(key_seed.encode("utf-8")).hexdigest()
+
     imagenes_subidas = []
     imagenes_file_id = []
+    temporary_media = []
     has_multiple = len(imagenes_locales) > 1
 
     for idx, img_path in enumerate(imagenes_locales):
@@ -233,10 +256,17 @@ def _build_instagram_post(noticia, auth_token):
             if temp_path:
                 path_to_upload = temp_path
 
-        display_name, file_id, public_url = _upload_with_retry(path_to_upload, nombre, auth_token)
-        if public_url:
-            imagenes_subidas.append(public_url)
-            imagenes_file_id.append(file_id)
+        uploaded = _upload_with_retry(
+            path_to_upload,
+            nombre,
+            ig_key,
+            media_store,
+        )
+        if uploaded and uploaded.source_url:
+            imagenes_subidas.append(uploaded.source_url)
+            temporary_media.append(uploaded.as_dict())
+            if uploaded.provider == "wix":
+                imagenes_file_id.append(uploaded.media_id)
         else:
             logger.warning("Error subiendo %s", img_path)
 
@@ -255,16 +285,14 @@ def _build_instagram_post(noticia, auth_token):
     if not imagenes_subidas:
         imagenes_subidas = noticia.get("imagenes_url", [])
 
-    source_link = noticia.get("source_url") or noticia.get("url") or noticia.get("link", "")
-    key_seed = canonicalize_url_for_key(source_link) or f"{source_link}|{titulo}"
-    ig_key = hashlib.sha1(key_seed.encode("utf-8")).hexdigest()
-
     return {
         "titulo": titulo,
         "texto_instagram": texto_completo,
         "imagenes_url": imagenes_subidas,
         "imagenes_file_id": imagenes_file_id,
+        "temporary_media": temporary_media,
         "ig_key": ig_key,
+        "wordpress_post_url": wordpress_post_url,
     }
 
 
@@ -273,11 +301,7 @@ def main():
         logger.error("No existe la carpeta data: %s", BASE_PATH)
         return
 
-    try:
-        auth_token = get_access_token()
-    except Exception as exc:
-        logger.error("No se pudo obtener token de Wix: %s", exc)
-        return
+    media_store = TemporaryMediaStore()
 
     archivos_noticias = [
         f for f in os.listdir(BASE_PATH)
@@ -328,7 +352,7 @@ def main():
                 )
                 continue
             try:
-                todas_noticias_instagram.append(_build_instagram_post(noticia, auth_token))
+                todas_noticias_instagram.append(_build_instagram_post(noticia, media_store))
             except Exception as exc:
                 logger.warning("Error en item de cola %s/%s: %s", idx, len(queue_items), exc)
                 queue_remainder.append(noticia)
@@ -365,7 +389,7 @@ def main():
                         )
                         continue
                     try:
-                        todas_noticias_instagram.append(_build_instagram_post(noticia, auth_token))
+                        todas_noticias_instagram.append(_build_instagram_post(noticia, media_store))
                         procesadas_archivo += 1
                     except Exception as exc:
                         logger.warning("Error procesando noticia en %s: %s", archivo, exc)

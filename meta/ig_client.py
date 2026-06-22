@@ -27,8 +27,7 @@ from utils.image_processor import (
     normalize_for_instagram_carousel_secondary,
 )
 from utils.pipeline_resume import mark_stage_done
-from wix.token_manager import get_access_token
-from wix.upload_image_wixcopy import upload_image_wix
+from pipeline.media_store import TemporaryMediaStore
 
 # Config
 PAGE_ID_P = config("FB_PAGE_ID_P")
@@ -58,8 +57,8 @@ PIPELINE_RESUME_PATH = os.path.join(DATA_PATH, "pipeline_resume_state.json")
 IG_TARGET_SIZE = tuple(map(int, os.getenv("IG_TARGET_SIZE", "1080,1350").split(",")))
 IG_MIN_ASPECT_RATIO = float(os.getenv("IG_MIN_ASPECT_RATIO", "0.8"))
 IG_MAX_ASPECT_RATIO = float(os.getenv("IG_MAX_ASPECT_RATIO", "1.91"))
-WIX_UPLOAD_RETRY_COUNT = int(os.getenv("WIX_UPLOAD_RETRY_COUNT", "3"))
-WIX_UPLOAD_RETRY_SLEEP = int(os.getenv("WIX_UPLOAD_RETRY_SLEEP", "3"))
+TEMP_UPLOAD_RETRY_COUNT = int(os.getenv("IG_TEMP_UPLOAD_RETRY_COUNT", os.getenv("WIX_UPLOAD_RETRY_COUNT", "3")))
+TEMP_UPLOAD_RETRY_SLEEP = int(os.getenv("IG_TEMP_UPLOAD_RETRY_SLEEP", os.getenv("WIX_UPLOAD_RETRY_SLEEP", "3")))
 IG_REBUILD_LAYOUT_ON_SOURCE_URLS = os.getenv("IG_REBUILD_LAYOUT_ON_SOURCE_URLS", "1") != "0"
 IG_WATERMARK_PATH = os.getenv(
     "IG_WATERMARK_PATH",
@@ -86,8 +85,8 @@ IG_TITLE_SHADOW_COLOR = tuple(map(int, os.getenv("IG_TITLE_SHADOW_COLOR", "0,0,0
 IG_TITLE_SHADOW_OFFSET = tuple(map(int, os.getenv("IG_TITLE_SHADOW_OFFSET", "3,3").split(",")))
 
 session = requests.Session()
-_wix_auth_token = None
 _page_access_token = None
+_temporary_media_store = None
 
 
 def _load_state():
@@ -189,7 +188,7 @@ def _save_pending(posts, reason, retry_after=None):
         "count": len(deduped),
         "pending": deduped,
     }
-    if retry_after is not None and reason != "rate_limited":
+    if retry_after is not None:
         payload["retry_after"] = int(retry_after)
     try:
         save_json(PENDING_PATH, payload)
@@ -216,7 +215,14 @@ def _build_pending_post(noticia):
         return None
 
     post_key = noticia.get("ig_key") or _make_post_key(caption, imagenes)
-    return {"ig_key": post_key, "titulo": titulo, "caption": caption, "imagenes": imagenes}
+    return {
+        "ig_key": post_key,
+        "titulo": titulo,
+        "caption": caption,
+        "imagenes": imagenes,
+        "temporary_media": noticia.get("temporary_media") or [],
+        "wordpress_post_url": noticia.get("wordpress_post_url") or "",
+    }
 
 
 def _load_file_posts(posted_state, failed_state=None):
@@ -263,11 +269,11 @@ def _load_file_posts(posted_state, failed_state=None):
     return pending
 
 
-def _get_wix_auth_token():
-    global _wix_auth_token
-    if _wix_auth_token is None:
-        _wix_auth_token = get_access_token()
-    return _wix_auth_token
+def _get_temporary_media_store():
+    global _temporary_media_store
+    if _temporary_media_store is None:
+        _temporary_media_store = TemporaryMediaStore()
+    return _temporary_media_store
 
 
 def _get_page_access_token():
@@ -281,6 +287,15 @@ def _is_wix_media_url(url):
     return isinstance(url, str) and "static.wixstatic.com" in url
 
 
+def _is_prepared_temporary_url(post, url):
+    if _is_wix_media_url(url):
+        return True
+    for item in post.get("temporary_media") or []:
+        if isinstance(item, dict) and item.get("source_url") == url:
+            return True
+    return False
+
+
 def _is_supported_instagram_ratio(width, height):
     if not width or not height:
         return False
@@ -288,16 +303,24 @@ def _is_supported_instagram_ratio(width, height):
     return IG_MIN_ASPECT_RATIO <= ratio <= IG_MAX_ASPECT_RATIO
 
 
-def _upload_prepared_media(file_path, file_name):
-    auth_token = _get_wix_auth_token()
-    for attempt in range(1, WIX_UPLOAD_RETRY_COUNT + 1):
+def _upload_prepared_media(file_path, file_name, ig_key):
+    for attempt in range(1, TEMP_UPLOAD_RETRY_COUNT + 1):
         try:
-            _, _, public_url = upload_image_wix(file_path, file_name, auth_token)
-            if public_url:
-                return public_url
+            media = _get_temporary_media_store().upload(
+                file_path,
+                file_name=file_name,
+                ig_key=ig_key,
+            )
+            if media.source_url:
+                return media.source_url
         except Exception as exc:
-            logger.warning("Upload Wix fallido %s/%s: %s", attempt, WIX_UPLOAD_RETRY_COUNT, exc)
-        time.sleep(WIX_UPLOAD_RETRY_SLEEP)
+            logger.warning(
+                "Upload temporal fallido %s/%s: %s",
+                attempt,
+                TEMP_UPLOAD_RETRY_COUNT,
+                exc,
+            )
+        time.sleep(TEMP_UPLOAD_RETRY_SLEEP)
     return None
 
 
@@ -398,7 +421,7 @@ def _normalize_image_url_for_instagram(url, post_key, image_idx, title_text, is_
 
     extension = mimetypes.guess_extension("image/jpeg") or ".jpg"
     upload_name = f"{base_name}{extension}"
-    public_url = _upload_prepared_media(normalized_path, upload_name)
+    public_url = _upload_prepared_media(normalized_path, upload_name, post_key)
 
     for temp_path in (source_path, normalized_path):
         try:
@@ -430,7 +453,10 @@ def _prepare_post_images(post, force_all=False):
     title_text = _sanitize_layout_title(post_copy.get("titulo") or _extract_title_from_caption(post_copy.get("caption", "")))
     normalized_urls = []
     image_infos = []
-    force_normalize_all = force_all or any(not _is_wix_media_url(url) for url in imagenes)
+    force_normalize_all = force_all or any(
+        not _is_prepared_temporary_url(post_copy, url)
+        for url in imagenes
+    )
 
     for url in imagenes:
         if force_normalize_all:
@@ -442,7 +468,7 @@ def _prepare_post_images(post, force_all=False):
             force_normalize_all = len(imagenes) > 1
 
     for idx, (url, image_info) in enumerate(zip(imagenes, image_infos), start=1):
-        should_normalize = force_normalize_all or not _is_wix_media_url(url)
+        should_normalize = force_normalize_all or not _is_prepared_temporary_url(post_copy, url)
         is_primary = idx == 1
 
         if image_info and not image_info["ratio_ok"]:
@@ -454,7 +480,7 @@ def _prepare_post_images(post, force_all=False):
             )
             should_normalize = True
 
-        if image_info is None and not _is_wix_media_url(url):
+        if image_info is None and not _is_prepared_temporary_url(post_copy, url):
             should_normalize = True
 
         if should_normalize:
@@ -898,6 +924,15 @@ def _build_publish_queue(state, failed_state):
     return queue
 
 
+def _is_retry_after_active(payload):
+    if not isinstance(payload, dict) or payload.get("reason") != "rate_limited":
+        return False
+    try:
+        return int(payload.get("retry_after") or 0) > int(time.time())
+    except (TypeError, ValueError):
+        return False
+
+
 def _count_recent_posts(posted_state, window_seconds):
     threshold = int(time.time()) - window_seconds
     posted = posted_state.get("posted", {})
@@ -1004,6 +1039,17 @@ if __name__ == "__main__":
             if result and result.get("id"):
                 state["posted"][post_key] = int(time.time())
                 _save_state(state)
+                try:
+                    _get_temporary_media_store().mark_consumed(
+                        post_key,
+                        timestamp=state["posted"][post_key],
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "No se pudo marcar media temporal consumida para %s: %s",
+                        post_key,
+                        exc,
+                    )
                 published_this_run += 1
                 mark_stage_done(
                     PIPELINE_RESUME_PATH,

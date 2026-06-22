@@ -37,6 +37,21 @@ def _imagen_info(file_path):
         return 696, 698
 
 
+def _primer_extracto(parrafos):
+    for item in parrafos or []:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                return text
+            continue
+        if isinstance(item, dict):
+            for child in item.get("items") or []:
+                text = str(child or "").strip()
+                if text:
+                    return text
+    return ""
+
+
 def preparar_estructura_wix(json_path, auth_token, openai_client=None):
     with open(json_path, "r", encoding="utf-8") as f:
         noticias = json.load(f)
@@ -79,6 +94,7 @@ def preparar_estructura_wix(json_path, auth_token, openai_client=None):
             logger.info("Sin token o imagen, se omite upload para: %s", titulo)
 
         parrafos = n.get("parrafos", [])
+        extracto = _primer_extracto(parrafos)
         nodes = []
 
         for item in parrafos:
@@ -156,10 +172,10 @@ def preparar_estructura_wix(json_path, auth_token, openai_client=None):
             })
 
         try:
-            category_ids = classifier.classify_title(titulo)
+            category_ids = classifier.classify_news(titulo, extracto)
         except Exception as exc:
             logger.warning("Fallo inesperado clasificando '%s': %s", titulo, exc)
-            category_ids = []
+            category_ids = [NewsCategoryClassifier.CATEGORY_TO_WIX_ID["Salta"]]
 
         estructura_wix.append({
             "payload": {

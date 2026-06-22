@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from pipeline.wordpress.client import WordPressClient, WordPressError
+from pipeline.wordpress.config import WordPressSettings
+from pipeline.wordpress.image_manager import FeaturedImageManager, FeaturedMediaResult
+from pipeline.wordpress.media_cache import MediaCache
+from pipeline.wordpress.post_adapter import WIX_TO_WORDPRESS_CATEGORY, WordPressPostAdapter
+from pipeline.wordpress.publisher import WordPressPublisher
+from utils.file_manager import load_json
+
+
+def _settings(tmp_path: Path) -> WordPressSettings:
+    return WordPressSettings(
+        root_dir=tmp_path,
+        base_url="https://wp.example.test",
+        username="api-user",
+        app_password="app-password",
+        default_author_id=3,
+        request_timeout=30,
+        request_retries=1,
+        retry_sleep=0,
+        request_delay=0,
+        media_cache_path=tmp_path / "data" / "media.sqlite3",
+        media_dir=tmp_path / "data" / "wordpress_media",
+        max_image_width=1400,
+        max_image_filesize_kb=250,
+        jpeg_quality=82,
+        normalize_images=True,
+    )
+
+
+def _support():
+    return {
+        "source_id_meta_registered": True,
+        "pipeline_source_id_filter_enabled": True,
+        "duplicate_guard_enabled": True,
+    }
+
+
+def test_post_payload_has_required_fields_and_no_slug(tmp_path):
+    adapter = WordPressPostAdapter(_settings(tmp_path))
+    news = {
+        "titulo": "Detenido durante un operativo policial",
+        "canonical_url": "https://prensa.policiadesalta.gob.ar/?p=12952",
+        "parrafos": ["Primer parrafo.", "Segundo parrafo."],
+    }
+
+    payload = adapter.build_payload(news, featured_media_id=44)
+
+    assert "slug" not in payload
+    assert payload["categories"] == [4]
+    assert payload["author"] == 3
+    assert payload["meta"]["_source_id"] == "prensa_policia:12952"
+    assert payload["featured_media"] == 44
+    assert payload["status"] == "publish"
+    assert payload["excerpt"] == "Primer parrafo."
+
+
+def test_post_payload_passes_excerpt_to_classifier(tmp_path):
+    adapter = WordPressPostAdapter(_settings(tmp_path))
+
+    class Classifier:
+        calls = []
+
+        def classify_news(self, title, excerpt=None):
+            self.calls.append((title, excerpt))
+            return ["e278b6f7-9daf-41e1-8498-7f1a812990cc"]
+
+    classifier = Classifier()
+    adapter.classifier = classifier
+    news = {
+        "titulo": "Avanza una investigacion",
+        "canonical_url": "https://prensa.policiadesalta.gob.ar/?p=12953",
+        "parrafos": ["La causa sumo nuevas pruebas.", "Segundo parrafo."],
+    }
+
+    payload = adapter.build_payload(news)
+
+    assert classifier.calls == [
+        ("Avanza una investigacion", "La causa sumo nuevas pruebas.")
+    ]
+    assert payload["categories"] == [4]
+
+
+def test_operativo_descacharrado_payload_is_salta(tmp_path):
+    adapter = WordPressPostAdapter(_settings(tmp_path))
+    news = {
+        "titulo": "Con buena respuesta vecinal se realizo el operativo de descacharrado en J.M. de Rosas",
+        "canonical_url": "https://prensa.municipalidadsalta.gob.ar/descacharrado",
+        "parrafos": ["El operativo municipal recorrio el barrio con servicios para vecinos."],
+    }
+
+    payload = adapter.build_payload(news)
+
+    assert payload["categories"] == [3]
+
+
+def test_wordpress_category_mapping_only_uses_active_categories():
+    assert set(WIX_TO_WORDPRESS_CATEGORY.values()) == {3, 4, 7}
+    assert 16 not in WIX_TO_WORDPRESS_CATEGORY.values()
+    assert 18 not in WIX_TO_WORDPRESS_CATEGORY.values()
+
+
+def test_wordpress_category_id_falls_back_to_salta_on_classifier_error(tmp_path):
+    adapter = WordPressPostAdapter(_settings(tmp_path))
+
+    class BrokenClassifier:
+        def classify_news(self, title, excerpt=None):
+            raise RuntimeError("boom")
+
+    adapter.classifier = BrokenClassifier()
+
+    assert adapter.category_id("Titulo ambiguo", "Extracto ambiguo") == 3
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (
+            "https://www.salta.gob.ar/prensa/noticias/nota-ejemplo-108460?utm_source=x",
+            "salta_gob:108460",
+        ),
+        (
+            "https://prensa.municipalidadsalta.gob.ar/nota-ejemplo/?fbclid=abc",
+            "municipalidad_salta:https://prensa.municipalidadsalta.gob.ar/nota-ejemplo",
+        ),
+    ],
+)
+def test_source_id_is_deterministic(tmp_path, url, expected):
+    adapter = WordPressPostAdapter(_settings(tmp_path))
+    assert adapter.source_id({"canonical_url": url}) == expected
+
+
+def test_public_link_uses_configured_https_host(tmp_path):
+    client = WordPressClient(_settings(tmp_path))
+    assert (
+        client.normalize_public_link(
+            "http://wrong-host.example/post/nota/?preview=0"
+        )
+        == "https://wp.example.test/post/nota/?preview=0"
+    )
+
+
+class _FakeClient:
+    def __init__(self, lookup_results, create_result=None, create_error=None):
+        self.lookup_results = list(lookup_results)
+        self.create_result = create_result
+        self.create_error = create_error
+        self.create_calls = []
+
+    def get_pipeline_support(self):
+        return _support()
+
+    def find_posts_by_source_id(self, source_id):
+        if self.lookup_results:
+            return self.lookup_results.pop(0)
+        return []
+
+    def create_post(self, payload):
+        self.create_calls.append(payload)
+        if self.create_error:
+            raise self.create_error
+        return self.create_result
+
+    @staticmethod
+    def normalize_public_link(link):
+        return str(link).replace("http://wp.example.test", "https://wp.example.test")
+
+
+def _news():
+    return {
+        "titulo": "Detenido durante un operativo policial",
+        "canonical_url": "https://prensa.policiadesalta.gob.ar/?p=12952",
+        "url": "https://prensa.policiadesalta.gob.ar/?p=12952",
+        "parrafos": ["Primer parrafo."],
+    }
+
+
+def _publisher(tmp_path, fake_client):
+    (tmp_path / "data").mkdir(parents=True)
+    publisher = WordPressPublisher(_settings(tmp_path), client=fake_client)
+    publisher.images = type(
+        "FakeImages",
+        (),
+        {
+            "prepare_and_upload": staticmethod(
+                lambda news, title: FeaturedMediaResult(
+                    status="uploaded",
+                    media_id=77,
+                )
+            )
+        },
+    )()
+    return publisher
+
+
+def test_existing_source_id_is_not_created_and_updates_social_queues(tmp_path):
+    client = _FakeClient(
+        [[{"id": 10, "link": "http://wp.example.test/post/existente/", "featured_media": 77}]]
+    )
+    publisher = _publisher(tmp_path, client)
+    input_path = tmp_path / "data" / "nuevas_noticias_test.json"
+    input_path.write_text(__import__("json").dumps([_news()]), encoding="utf-8")
+
+    summary = publisher.publish_pending(limit=1, keep_input=True)
+
+    assert summary.existing == 1
+    assert client.create_calls == []
+    social = load_json(str(tmp_path / "data" / "noticias_sociales_pendientes.json"))
+    instagram = load_json(str(tmp_path / "data" / "noticias_instagram_queue.json"))
+    assert social[0]["link"] == "https://wp.example.test/post/existente/"
+    assert "https://wp.example.test/post/existente/" in social[0]["content"]
+    assert instagram[0]["wordpress_post_url"] == "https://wp.example.test/post/existente/"
+    assert instagram[0]["source_url"].startswith("https://prensa.policiadesalta.gob.ar")
+
+
+def test_duplicate_409_is_reconciled(tmp_path):
+    duplicate = WordPressError(
+        "duplicate",
+        status_code=409,
+        payload={"code": "holasalta_duplicate_source_id"},
+    )
+    client = _FakeClient(
+        [
+            [],
+            [{"id": 11, "link": "https://wp.example.test/post/reconciliado/", "featured_media": 77}],
+        ],
+        create_error=duplicate,
+    )
+    publisher = _publisher(tmp_path, client)
+    result = publisher._publish_one(_news())
+
+    assert result.outcome == "existing"
+    assert result.wp_post_id == 11
+    assert len(client.create_calls) == 1
+
+
+def test_featured_media_is_persistent_and_reused_by_hash(tmp_path):
+    settings = _settings(tmp_path)
+    settings.media_dir.mkdir(parents=True)
+    image_path = tmp_path / "featured.jpg"
+    Image.new("RGB", (800, 600), "red").save(image_path, "JPEG")
+
+    class Client:
+        calls = 0
+
+        def upload_media(self, path, title=None, mime_type=None):
+            self.calls += 1
+            return {"id": 55, "source_url": "https://wp.example.test/uploads/featured.jpg"}
+
+    client = Client()
+    manager = FeaturedImageManager(settings, client, MediaCache(settings.media_cache_path))
+    news = {"imagen": str(image_path)}
+
+    first = manager.prepare_and_upload(news, title="Featured")
+    second = manager.prepare_and_upload(news, title="Featured")
+
+    assert first.media_id == 55
+    assert second.media_id == 55
+    assert second.status == "reused_by_hash"
+    assert client.calls == 1

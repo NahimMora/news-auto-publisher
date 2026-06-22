@@ -15,48 +15,59 @@ class NewsCategoryClassifier:
         "Salta": "0d80fe16-527a-4e1e-89e3-6a85d1dc22bd",
         "Policiales": "e278b6f7-9daf-41e1-8498-7f1a812990cc",
         "Deportes": "54430c17-c623-4df7-ae39-8c99152b6389",
-        "Espect\u00e1culos": "a7c9b8d0-dd92-4041-af23-f8fbf8d91dc4",
-        "Sabias Que": "2306f9fa-5757-43c6-bca7-0d9f1d22e64d",
     }
+    DEFAULT_LABEL = "Salta"
     VALID_LABELS = set(CATEGORY_TO_WIX_ID.keys()) | {"None"}
 
     CACHE_MAXSIZE = 5000
 
-    POLICE_KEYWORDS = (
-        "detenido", "detuvieron", "homicidio", "asesinato", "robo", "allanamiento",
-        "operativo", "policia", "policial", "fiscal", "imputado", "acusado",
-        "violencia", "crimen", "detencion", "detienen", "detiene",
+    POLICE_STRONG_KEYWORDS = (
+        "detenido", "detenida", "detenidos", "detenidas", "detuvieron",
+        "detienen", "detiene", "detencion", "detenciones", "demorado",
+        "demorada", "homicidio", "homicidios", "asesinato", "femicidio",
+        "crimen", "crimenes", "robo", "robos", "robaron", "hurtaron",
+        "hurto", "hurtos", "asaltaron", "asalto", "allanamiento",
+        "allanamientos", "allanaron", "secuestro", "secuestraron", "droga",
+        "drogas", "narcotrafico", "fiscal", "fiscales", "fiscalia",
+        "imputado", "imputada", "imputaron", "acusado", "acusada",
+        "condenado", "condenada",
+    )
+    POLICE_ACTION_KEYWORDS = (
+        "operativo", "operativos", "procedimiento", "procedimientos",
+    )
+    POLICE_CONTEXT_KEYWORDS = (
+        "policia", "policias", "policial", "policiales", "investigacion", "causa",
+        "justicia", "judicial", "judiciales", "delito", "delitos",
     )
     SPORT_KEYWORDS = (
-        "partido", "gol", "liga", "torneo", "campeonato", "futbol", "river",
-        "boca", "seleccion", "deportes", "basquet", "voley", "tenis",
+        "partido", "gol", "goles", "liga", "torneo", "campeonato",
+        "futbol", "deportes", "deportivo", "deportiva", "basquet", "voley",
+        "tenis", "rugby", "boxeo", "seleccion", "atleta",
     )
-    SHOW_KEYWORDS = (
-        "show", "concierto", "festival", "cantante", "actor", "pelicula",
-        "teatro", "espectaculo", "celebridad", "musica",
-    )
-    TECH_KEYWORDS = (
-        "tecnologia", "inteligencia artificial", "internet", "redes sociales",
-        "curiosidad", "sabias", "dato curioso", "dato", "viral",
+    CIVIC_KEYWORDS = (
+        "descacharrado", "vecinal", "municipalidad", "municipal", "barrio",
+        "barrios", "capacitacion", "obra", "obras", "salud", "hospital",
+        "escuela", "escuelas", "servicio", "servicios", "gobierno",
+        "provincia", "vecino", "vecinos", "jornada", "comunidad",
+        "educacion",
     )
 
     _JSON_BLOCK_RE = re.compile(r"\{[\s\S]*?\}")
 
     _SYSTEM_PROMPT = (
         "Sos un clasificador de noticias para un portal de Salta, Argentina. "
-        "Debes elegir UNA sola categoria usando solo el titulo.\n\n"
+        "Debes elegir UNA sola categoria usando el titulo y el extracto.\n\n"
         "Categorias validas:\n"
         "- Policiales: crimenes, homicidios, operativos policiales, casos judiciales, detenciones, investigaciones.\n"
         "- Deportes: eventos deportivos, partidos, equipos, jugadores, campeonatos.\n"
-        "- Espectaculos: musica, celebridades, shows, teatro, entretenimiento.\n"
-        "- Sabias Que: curiosidades, tecnologia, temas de internet, datos educativos.\n"
         "- Salta: noticias generales de la provincia de Salta que no entren en otras categorias.\n\n"
-        "Regla clave: si ocurre en Salta y es policial, corresponde Policiales.\n"
+        "Regla clave: 'operativo' solo corresponde Policiales si el contexto indica policia, delito o justicia. "
+        "Operativos municipales, sanitarios o vecinales corresponden Salta.\n"
         "Si no hay certeza suficiente, responde None.\n\n"
         "Responde SIEMPRE JSON estricto con este formato exacto:\n"
         '{"category":"Policiales"}\n\n'
         'Valores permitidos para "category": '
-        "Policiales, Deportes, Espect\u00e1culos, Sabias Que, Salta, None."
+        "Policiales, Deportes, Salta, None."
     )
 
     def __init__(self, openai_client):
@@ -64,83 +75,99 @@ class NewsCategoryClassifier:
         self._cache: OrderedDict[str, tuple[str, ...]] = OrderedDict()
 
     def classify_title(self, title: str) -> list[str]:
+        """Backward-compatible wrapper for callers that only have a title."""
+        return self.classify_news(title, None)
+
+    def classify_news(self, title: str, excerpt: str | None = None) -> list[str]:
         """
         Returns a list with zero or one Wix category ID.
         Never raises exceptions.
         """
         try:
-            if not isinstance(title, str):
-                if title is None:
-                    logger.info("Clasificacion omitida: titulo None.")
-                    return []
-                title = str(title)
-
-            raw_title = title.strip()
-            if not raw_title or len(raw_title) < 5:
-                logger.info("Clasificacion omitida: titulo vacio o muy corto.")
+            raw_title = self._coerce_text(title)
+            raw_excerpt = self._coerce_text(excerpt)
+            raw_combined = " ".join(part for part in (raw_title, raw_excerpt) if part).strip()
+            if not raw_combined or len(raw_combined) < 5:
+                logger.info("Clasificacion omitida: texto vacio o muy corto.")
                 return []
 
             normalized_title = self._normalize_text(raw_title)
-            if not normalized_title or len(normalized_title) < 5:
-                logger.info("Clasificacion omitida: titulo normalizado invalido.")
+            normalized_excerpt = self._normalize_text(raw_excerpt)
+            normalized_text = " ".join(
+                part for part in (normalized_title, normalized_excerpt) if part
+            ).strip()
+            if not normalized_text or len(normalized_text) < 5:
+                logger.info("Clasificacion omitida: texto normalizado invalido.")
                 return []
 
-            cached_result = self._cache_get(normalized_title)
+            cache_key = f"{normalized_title}\n{normalized_excerpt}"
+            cached_result = self._cache_get(cache_key)
             if cached_result is not None:
-                logger.debug("Cache hit para titulo normalizado: %s", normalized_title)
+                logger.debug("Cache hit para noticia normalizada: %s", cache_key)
                 return cached_result
 
-            heuristic_label = self._classify_by_heuristics(normalized_title)
+            heuristic_label = self._classify_by_heuristics(normalized_text)
             if heuristic_label:
                 logger.debug("Heuristic classification hit: %s", heuristic_label)
                 result = self._label_to_result(heuristic_label)
-                self._cache_set(normalized_title, result)
+                self._cache_set(cache_key, result)
                 return result
 
-            logger.debug("AI classification used for title: %s", normalized_title)
-            ai_label = self._classify_by_ai(raw_title)
+            logger.debug("AI classification used for news: %s", normalized_text)
+            ai_label = self._classify_by_ai(raw_title, raw_excerpt)
+            if not ai_label or ai_label == "None":
+                ai_label = self.DEFAULT_LABEL
             result = self._label_to_result(ai_label)
-            self._cache_set(normalized_title, result)
+            self._cache_set(cache_key, result)
             return result
         except Exception as exc:
-            logger.exception("Fallo inesperado en classify_title: %s", exc)
-            return []
+            logger.exception("Fallo inesperado en classify_news: %s", exc)
+            return self._label_to_result(self.DEFAULT_LABEL)
 
-    def _classify_by_heuristics(self, normalized_title: str) -> str | None:
+    def _classify_by_heuristics(self, normalized_text: str) -> str | None:
         try:
-            if self._contains_keywords(normalized_title, self.POLICE_KEYWORDS):
+            if self._contains_keywords(normalized_text, self.POLICE_STRONG_KEYWORDS):
                 return "Policiales"
-            if self._contains_keywords(normalized_title, self.SPORT_KEYWORDS):
+            if (
+                self._contains_keywords(normalized_text, self.POLICE_ACTION_KEYWORDS)
+                and self._contains_keywords(normalized_text, self.POLICE_CONTEXT_KEYWORDS)
+            ):
+                return "Policiales"
+            if self._contains_keywords(normalized_text, self.SPORT_KEYWORDS):
                 return "Deportes"
-            if self._contains_keywords(normalized_title, self.SHOW_KEYWORDS):
-                return "Espect\u00e1culos"
-            if self._contains_keywords(normalized_title, self.TECH_KEYWORDS):
-                return "Sabias Que"
+            if self._contains_keywords(normalized_text, self.CIVIC_KEYWORDS):
+                return "Salta"
             return None
         except Exception as exc:
             logger.warning("Fallo heuristico, se intentara fallback AI: %s", exc)
             return None
 
-    def _classify_by_ai(self, title: str) -> str | None:
+    def _classify_by_ai(self, title: str, excerpt: str | None = None) -> str | None:
         if self.openai_client is None:
             logger.warning("AI fallback no disponible: openai_client no configurado.")
             return None
 
-        raw_content = self._call_openai(title)
+        raw_content = self._call_openai(title, excerpt)
         if not raw_content:
             logger.warning("AI failure fallback: respuesta vacia o error.")
             return None
 
         return self._parse_category_label(raw_content)
 
-    def _call_openai(self, title: str) -> str | None:
+    def _call_openai(self, title: str, excerpt: str | None = None) -> str | None:
         try:
             response = self.openai_client.chat.completions.create(
                 model="gpt-4o-mini",
                 response_format={"type": "json_object"},
                 messages=[
                     {"role": "system", "content": self._SYSTEM_PROMPT},
-                    {"role": "user", "content": f'Titulo: "{title}"'},
+                    {
+                        "role": "user",
+                        "content": (
+                            f'Titulo: "{self._truncate_for_prompt(title)}"\n'
+                            f'Extracto: "{self._truncate_for_prompt(excerpt)}"'
+                        ),
+                    },
                 ],
                 temperature=0,
                 max_tokens=50,
@@ -271,10 +298,25 @@ class NewsCategoryClassifier:
                 if normalized_keyword in normalized_title:
                     return True
                 continue
-            pattern = r"\b" + re.escape(normalized_keyword) + r"\w*\b"
+            pattern = r"\b" + re.escape(normalized_keyword) + r"\b"
             if re.search(pattern, normalized_title):
                 return True
         return False
+
+    @staticmethod
+    def _coerce_text(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return str(value).strip()
+
+    @staticmethod
+    def _truncate_for_prompt(value: str | None, max_chars: int = 1200) -> str:
+        text = str(value or "").strip()
+        if len(text) <= max_chars:
+            return text
+        return text[:max_chars].rsplit(" ", 1)[0].strip()
 
     @staticmethod
     def _normalize_text(value: str) -> str:
