@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,9 @@ from .client import WordPressClient
 from .config import WordPressSettings
 from .image_normalizer import inspect_image, needs_normalization, normalize_image
 from .media_cache import MediaCache
+from .social_image import build_social_image
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,15 @@ class FeaturedImageManager:
         self.settings = settings
         self.client = client
         self.cache = cache
+        if settings.social_image_enabled:
+            logger.info(
+                "Social image generation enabled (%dx%d, target %d-%d KB, hard max %d KB)",
+                settings.social_image_width,
+                settings.social_image_height,
+                settings.social_image_target_min_kb,
+                settings.social_image_target_max_kb,
+                settings.social_image_hard_max_kb,
+            )
 
     def prepare_and_upload(self, news: dict, *, title: str) -> FeaturedMediaResult:
         source_url = _primary_remote_image(news)
@@ -68,7 +81,7 @@ class FeaturedImageManager:
                     file_hash=info.file_hash,
                 )
 
-            upload_path = normalize_image(local_path, self.settings) if needs_normalization(info, self.settings) else local_path
+            upload_path = self._prepare_upload_path(local_path, info)
             upload_info = inspect_image(upload_path)
             existing = self.cache.find_permanent(file_hash=upload_info.file_hash)
             if existing:
@@ -101,6 +114,20 @@ class FeaturedImageManager:
             )
         except Exception as exc:
             return FeaturedMediaResult(status="failed", error=str(exc))
+
+    def _prepare_upload_path(self, local_path: Path, info) -> Path:
+        if self.settings.social_image_enabled:
+            try:
+                result = build_social_image(local_path, self.settings, name_hint=info.file_hash)
+                return result.path
+            except Exception as exc:
+                logger.warning(
+                    "Social image generation failed, falling back to current image flow: %s",
+                    exc,
+                )
+        if needs_normalization(info, self.settings):
+            return normalize_image(local_path, self.settings)
+        return local_path
 
     def _download(self, source_url: str) -> Path:
         suffix = Path(urlparse(source_url).path).suffix.lower()
