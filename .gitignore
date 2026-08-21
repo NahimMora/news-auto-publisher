@@ -69,6 +69,14 @@ data/*.jpeg
 data/*.webp
 data/*.ttf
 
+# Brand assets required by the Instagram image pipeline (tracked despite the
+# blanket data/*.png|*.ttf ignore above)
+!data/logo_HolaSalta.png
+!data/logo_cuadrado.png
+!data/www.HolaSalta.com.png
+!data/icono_deslizar.png
+!data/Anton-Regular.ttf
+
 # IDE/editor local files
 .vscode/
 .idea/
