@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from utils.file_manager import load_json, save_json
 from utils.instagram_queue import (
@@ -32,7 +34,9 @@ from .image_manager import FeaturedImageManager, FeaturedMediaResult
 from .media_cache import MediaCache
 from .post_adapter import WordPressPostAdapter
 from .preview_check import PreviewChecker
+from .prewarm import prewarm_wordpress_post
 from .publish_throttle import PublishThrottle
+from .r2_og_image import R2OgImageManager, remove_social_og_meta
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class PublishResult:
     wp_post_id: int | None = None
     wordpress_post_url: str | None = None
     featured_media_id: int | None = None
+    social_og_image_url: str | None = None
     error: str | None = None
 
 
@@ -67,12 +72,15 @@ class WordPressPublisher:
         *,
         client: WordPressClient | None = None,
         logger: logging.Logger | None = None,
+        sleep_fn=time.sleep,
     ):
+        self._sleep = sleep_fn
         self.settings = settings or load_wordpress_settings()
         self.client = client or WordPressClient(self.settings)
         self.cache = MediaCache(self.settings.media_cache_path)
         self.adapter = WordPressPostAdapter(self.settings, openai_client=_openai_client())
         self.images = FeaturedImageManager(self.settings, self.client, self.cache)
+        self.r2_og_images = R2OgImageManager(self.settings)
         self.throttle = PublishThrottle(self.settings)
         self.preview_checker = PreviewChecker(self.settings)
         self.data_dir = self.settings.root_dir / "data"
@@ -154,6 +162,14 @@ class WordPressPublisher:
                     skipped += 1
                 else:
                     failed += 1
+                    if _is_public_media_rate_limit(result):
+                        limit_reached = True
+                        self.logger.warning(
+                            "[Batch paused] source_id=%s reason=public_media_rate_limited error=%s",
+                            result.source_id,
+                            result.error,
+                        )
+                        break
                     continue
 
                 is_success = result.outcome in ("created", "existing")
@@ -254,6 +270,13 @@ class WordPressPublisher:
                 image_result.status,
                 image_result.error,
             )
+            if image_result.status in {"unavailable", "rate_limited", "invalid", "failed"}:
+                return PublishResult(
+                    source_id=source_id,
+                    outcome="failed",
+                    featured_media_id=image_result.media_id,
+                    error=image_result.error,
+                )
         else:
             self.logger.info(
                 "[Featured] source_id=%s status=%s media_id=%s",
@@ -262,14 +285,42 @@ class WordPressPublisher:
                 image_result.media_id,
             )
 
+        social_og_image_url = self._prepare_social_og_image(news, title, source_id, image_result)
+
         payload = self.adapter.build_payload(
             news,
             featured_media_id=image_result.media_id,
+            social_og_image_url=social_og_image_url,
         )
         try:
             post = self.client.create_post(payload)
-            return self._record_success(news, source_id, post, image_result, "created")
+            return self._record_success(
+                news,
+                source_id,
+                post,
+                image_result,
+                "created",
+                social_og_image_url=social_og_image_url,
+            )
         except WordPressError as exc:
+            if social_og_image_url and _is_social_og_meta_rejection(exc):
+                self.logger.warning(
+                    "[Social OG meta rejected] source_id=%s; reintentando sin meta OG error=%s",
+                    source_id,
+                    exc,
+                )
+                try:
+                    post = self.client.create_post(remove_social_og_meta(payload))
+                    return self._record_success(
+                        news,
+                        source_id,
+                        post,
+                        image_result,
+                        "created",
+                        social_og_image_url=None,
+                    )
+                except WordPressError as retry_exc:
+                    exc = retry_exc
             if exc.status_code == 409 and exc.code == DUPLICATE_SOURCE_CODE:
                 self.logger.warning(
                     "[Post conflict] source_id=%s; reconciliando",
@@ -316,6 +367,27 @@ class WordPressPublisher:
             purge_result = None
 
         try:
+            prewarm_result = prewarm_wordpress_post(
+                self.settings,
+                result.wordpress_post_url,
+                expected_og_image_url=result.social_og_image_url,
+                post_id=result.wp_post_id,
+                sleep_fn=self._sleep,
+            )
+        except Exception as exc:
+            self.logger.warning(
+                "[Prewarm failed] source_id=%s error=%s", result.source_id, exc
+            )
+            prewarm_result = None
+
+        if (
+            prewarm_result
+            and prewarm_result.status == "success"
+            and self.settings.wordpress_prewarm_initial_delay_seconds
+        ):
+            self._sleep(self.settings.wordpress_prewarm_initial_delay_seconds)
+
+        try:
             self.preview_checker.check(
                 result.wordpress_post_url,
                 purged=bool(purge_result and purge_result.status == "succeeded"),
@@ -331,11 +403,19 @@ class WordPressPublisher:
         source_id: str,
         post: dict[str, Any],
     ) -> PublishResult:
+        meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
         image_result = FeaturedMediaResult(
             status="existing",
             media_id=int(post.get("featured_media") or 0) or None,
         )
-        return self._record_success(news, source_id, post, image_result, "existing")
+        return self._record_success(
+            news,
+            source_id,
+            post,
+            image_result,
+            "existing",
+            social_og_image_url=_social_og_url_from_meta(meta),
+        )
 
     def _record_success(
         self,
@@ -344,6 +424,7 @@ class WordPressPublisher:
         post: dict[str, Any],
         image_result: FeaturedMediaResult,
         outcome: str,
+        social_og_image_url: str | None = None,
     ) -> PublishResult:
         post_id = int(post["id"])
         link = self.client.normalize_public_link(post.get("link"))
@@ -359,6 +440,7 @@ class WordPressPublisher:
                 or int(post.get("featured_media") or 0)
                 or None
             ),
+            social_og_image_url=social_og_image_url,
         )
         mark_stage_done(
             str(self.resume_path),
@@ -369,18 +451,58 @@ class WordPressPublisher:
                 "wp_post_id": result.wp_post_id,
                 "wordpress_post_url": result.wordpress_post_url,
                 "featured_media_id": result.featured_media_id,
+                "social_og_image_url": result.social_og_image_url,
                 "status": outcome,
             },
         )
         self.logger.info(
-            "[Post %s] source_id=%s wp_id=%s url=%s featured_media=%s",
+            "[Post %s] source_id=%s wp_id=%s url=%s featured_media=%s social_og_image=%s",
             outcome,
             source_id,
             post_id,
             link,
             result.featured_media_id,
+            result.social_og_image_url,
         )
         return result
+
+    def _prepare_social_og_image(
+        self,
+        news: dict,
+        title: str,
+        source_id: str,
+        image_result: FeaturedMediaResult,
+    ) -> str | None:
+        if not self.settings.enable_r2_og_image:
+            self.logger.info("ENABLE_R2_OG_IMAGE inactive; using current WordPress OG behavior")
+            return None
+
+        fallback_url = _https_url(image_result.media_url)
+        r2_result = self.r2_og_images.prepare_and_upload(
+            news,
+            title=title,
+            source_id=source_id,
+        )
+        if r2_result.status == "uploaded" and r2_result.public_url:
+            return r2_result.public_url
+
+        if fallback_url:
+            self.logger.warning(
+                "[Social OG fallback] source_id=%s fallback_featured_image=%s r2_status=%s error=%s",
+                source_id,
+                fallback_url,
+                r2_result.status,
+                r2_result.error,
+            )
+            return fallback_url
+
+        self.logger.warning(
+            "[Social OG fallback missing] source_id=%s r2_status=%s error=%s",
+            source_id,
+            r2_result.status,
+            r2_result.error,
+        )
+        return None
 
     @staticmethod
     def _build_queue_items(
@@ -403,6 +525,8 @@ class WordPressPublisher:
             "source_id": result.source_id,
             "wordpress_post_url": link,
         }
+        if result.social_og_image_url:
+            publication["social_og_image_url"] = result.social_og_image_url
         if not is_valid_social_post(publication):
             raise ValueError(f"Publicacion social invalida para {result.source_id}")
 
@@ -412,6 +536,8 @@ class WordPressPublisher:
         instagram_item["source_id"] = result.source_id
         instagram_item["link"] = link
         instagram_item["wordpress_post_url"] = link
+        if result.social_og_image_url:
+            instagram_item["social_og_image_url"] = result.social_og_image_url
         return publication, instagram_item
 
 
@@ -558,13 +684,55 @@ def _is_placeholder_title(value: str) -> bool:
     return normalize_text_for_key(value) in {"", "sin titulo", "sin tÃ­tulo"}
 
 
+def _is_public_media_rate_limit(result: PublishResult) -> bool:
+    error = str(result.error or "").lower()
+    return (
+        "featured_media_rate_limited" in error
+        or "temporary_media_rate_limited" in error
+        or "status=429" in error
+        or "http_429" in error
+    )
+
+
+def _is_social_og_meta_rejection(exc: WordPressError) -> bool:
+    payload = str(getattr(exc, "payload", "") or "").lower()
+    message = str(exc).lower()
+    text = payload + " " + message
+    return (
+        exc.status_code == 400
+        and "meta" in text
+        and (
+            "rank_math" in text
+            or "_holasalta_social_og" in text
+            or "rest_invalid_param" in text
+        )
+    )
+
+
+def _social_og_url_from_meta(meta: dict[str, Any]) -> str | None:
+    return _https_url(
+        meta.get("_holasalta_social_og_image_url")
+        or meta.get("rank_math_facebook_image")
+        or meta.get("rank_math_twitter_image")
+    )
+
+
+def _https_url(value: Any) -> str | None:
+    url = str(value or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return url
+    return None
+
+
 def _openai_client():
-    if not os.getenv("OPENAI_API_KEY"):
+    if not os.getenv("GEMINI_API_KEY"):
         return None
     try:
         import openai
 
-        openai.api_key = os.getenv("OPENAI_API_KEY")
+        openai.api_key = os.getenv("GEMINI_API_KEY")
+        openai.base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         return openai
     except Exception:
         return None

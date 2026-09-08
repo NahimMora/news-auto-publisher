@@ -3,19 +3,95 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from urllib.parse import urlparse
 import time
 import re
+
+
+def _same_origin(current_url, expected_url):
+    current = urlparse(str(current_url or ""))
+    expected = urlparse(str(expected_url or ""))
+    return bool(
+        current.scheme in ("http", "https")
+        and expected.netloc
+        and current.netloc == expected.netloc
+    )
+
 
 class WhatsAppClient:
     def __init__(self, driver):
         self.driver = driver
         self.url = "https://web.whatsapp.com/"
+
+    def _current_url(self):
+        try:
+            return self.driver.current_url or ""
+        except Exception:
+            return ""
+
+    def _wait_current_url(self, expected_url, timeout=8, poll=0.25):
+        deadline = time.monotonic() + max(0, timeout)
+
+        while True:
+            if _same_origin(self._current_url(), expected_url):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+
+    def _stop_loading(self):
+        try:
+            self.driver.execute_script("window.stop();")
+        except Exception:
+            pass
+
+    def _navigate(self, url, page_load_timeout=45, settle_timeout=8):
+        try:
+            self.driver.set_page_load_timeout(page_load_timeout)
+        except Exception:
+            pass
+
+        print(f"[WPP] Navegando a {url}")
+
+        try:
+            self.driver.execute_cdp_cmd("Page.navigate", {"url": url})
+            if self._wait_current_url(url, timeout=settle_timeout):
+                return True
+            print(f"[WPP] CDP no cambio la URL. URL actual: {self._current_url() or 'about:blank'}")
+        except WebDriverException as exc:
+            print(f"[WPP] CDP Page.navigate fallo: {exc}")
+
+        try:
+            self.driver.execute_script("window.location.assign(arguments[0]);", url)
+            if self._wait_current_url(url, timeout=settle_timeout):
+                return True
+            print(f"[WPP] JS location no cambio la URL. URL actual: {self._current_url() or 'about:blank'}")
+        except WebDriverException as exc:
+            print(f"[WPP] JS location fallo: {exc}")
+
+        try:
+            self.driver.get(url)
+            if self._wait_current_url(url, timeout=2):
+                return True
+        except TimeoutException:
+            print(f"[WPP] Timeout cargando {url}; se detiene la carga y se continua.")
+            self._stop_loading()
+            if self._wait_current_url(url, timeout=2):
+                return True
+        except WebDriverException as exc:
+            print(f"[WPP] driver.get fallo: {exc}")
+
+        print(f"[WPP] No se pudo navegar a WhatsApp. URL actual: {self._current_url() or 'about:blank'}")
+        return False
     
     def iniciar(self, timeout=180):
         """Abre WhatsApp y espera login."""
-        self.driver.get(self.url)
         print("[WPP] Abriendo WhatsApp Web...")
         print("[WPP] Si es la primera vez, escanea el codigo QR.")
+
+        if not self._navigate(self.url):
+            return False
         
         try:
             selectores = [
@@ -57,7 +133,7 @@ class WhatsAppClient:
     
     def volver(self):
         """Vuelve a WhatsApp."""
-        self.driver.get(self.url)
+        self._navigate(self.url)
         time.sleep(3)
     
     def buscar_chat(self, nombre):

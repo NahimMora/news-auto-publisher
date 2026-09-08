@@ -27,6 +27,7 @@ def _settings(tmp_path: Path, **overrides) -> WordPressSettings:
         max_image_filesize_kb=250,
         jpeg_quality=82,
         normalize_images=True,
+        public_media_check_enabled=False,
     )
     base.update(overrides)
     settings = WordPressSettings(**base)

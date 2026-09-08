@@ -253,18 +253,19 @@ def main():
     logger.info("Se encontraron %s archivos de noticias", len(archivos_noticias))
 
     openai_client = None
-    openai_api_key = os.getenv("OPENAI_API_KEY")
-    if openai and openai_api_key:
+    gemini_api_key = os.getenv("GEMINI_API_KEY")
+    if openai and gemini_api_key:
         try:
-            openai.api_key = openai_api_key
+            openai.api_key = gemini_api_key
+            openai.base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
             openai_client = openai
         except Exception as exc:
-            logger.warning("No se pudo inicializar cliente OpenAI para categorias: %s", exc)
+            logger.warning("No se pudo inicializar cliente Gemini para categorias: %s", exc)
             openai_client = None
     elif not openai:
         logger.warning("Libreria openai no disponible. Se usaran heuristicas y fallback Salta.")
     else:
-        logger.warning("OPENAI_API_KEY no configurada. Se usaran heuristicas y fallback Salta.")
+        logger.warning("GEMINI_API_KEY no configurada. Se usaran heuristicas y fallback Salta.")
 
     pin_client = _build_pin_client()
 

@@ -10,26 +10,51 @@ dropped, not retried.
 from __future__ import annotations
 
 import logging
-import re
 import time
+from html.parser import HTMLParser
 
 import requests
 
 from .config import WordPressSettings
+from .public_media import PublicMediaVerifier
 
 logger = logging.getLogger(__name__)
-
-_OG_IMAGE_RE = re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]*>', re.IGNORECASE)
 
 _FACEBOOK_USER_AGENT = (
     "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 )
 
 
+class _OgImageParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.image_url = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "meta":
+            return
+        attr_map = {str(key).lower(): str(value or "") for key, value in attrs}
+        if attr_map.get("property", "").lower() == "og:image":
+            self.image_url = attr_map.get("content", "").strip()
+
+
+def _extract_og_image(html: str) -> str:
+    parser = _OgImageParser()
+    parser.feed(html or "")
+    return parser.image_url
+
+
 class PreviewChecker:
-    def __init__(self, settings: WordPressSettings, *, sleep_fn=time.sleep):
+    def __init__(
+        self,
+        settings: WordPressSettings,
+        *,
+        sleep_fn=time.sleep,
+        media_verifier: PublicMediaVerifier | None = None,
+    ):
         self.settings = settings
         self._sleep = sleep_fn
+        self.media_verifier = media_verifier or PublicMediaVerifier(settings, sleep_fn=sleep_fn)
         self._checked_this_run = 0
 
     def check(self, url: str, *, purged: bool) -> str:
@@ -66,9 +91,24 @@ class PreviewChecker:
             )
             return "bad_status"
 
-        if not _OG_IMAGE_RE.search(response.text or ""):
+        og_image = _extract_og_image(response.text or "")
+        if not og_image:
             logger.warning("Facebook preview check failed, continuing: og:image missing")
             return "missing_og_image"
+
+        image_result = self.media_verifier.wait_for_image(
+            og_image,
+            purpose="facebook_og_image",
+            user_agent=_FACEBOOK_USER_AGENT,
+        )
+        if not image_result.ok:
+            logger.warning(
+                "Facebook preview check failed, continuing: og:image unavailable status=%s type=%s error=%s",
+                image_result.status_code,
+                image_result.content_type,
+                image_result.error,
+            )
+            return "bad_og_image"
 
         logger.info("Facebook preview check OK")
         return "ok"

@@ -117,8 +117,14 @@ def _upload_with_retry(img_path, nombre, ig_key, media_store):
             )
         except Exception as exc:
             logger.warning("Upload fallido %s/%s: %s", attempt, UPLOAD_RETRY_COUNT, exc)
+            if _is_temp_media_rate_limited(exc):
+                raise
             time.sleep(UPLOAD_RETRY_SLEEP)
     return None
+
+
+def _is_temp_media_rate_limited(exc):
+    return "temporary_media_rate_limited" in str(exc).lower()
 
 
 def _dedupe_instagram_posts(posts):
@@ -190,6 +196,12 @@ def _build_instagram_post(noticia, media_store):
         texto_completo = texto_completo[:available].rstrip() + "\n\n" + full_story_text
 
     imagenes_locales = []
+    had_media_candidates = bool(
+        noticia.get("imagen_optimizada")
+        or noticia.get("imagen")
+        or noticia.get("imagenes_secundarias")
+        or noticia.get("imagenes_url")
+    )
     if noticia.get("imagen_optimizada"):
         imagenes_locales.append(noticia["imagen_optimizada"])
     elif noticia.get("imagen"):
@@ -282,8 +294,13 @@ def _build_instagram_post(noticia, media_store):
             except Exception as exc:
                 logger.warning("No se pudo eliminar temporal %s: %s", img_path, exc)
 
-    if not imagenes_subidas:
+    if not imagenes_subidas and not had_media_candidates:
         imagenes_subidas = noticia.get("imagenes_url", [])
+    elif had_media_candidates and not imagenes_subidas:
+        raise RuntimeError(
+            "No se logro preparar media publica disponible para Instagram: "
+            f"{titulo}"
+        )
 
     return {
         "titulo": titulo,
@@ -352,19 +369,29 @@ def main():
                 )
                 continue
             try:
-                todas_noticias_instagram.append(_build_instagram_post(noticia, media_store))
+                post = _build_instagram_post(noticia, media_store)
+                if post.get("imagenes_url"):
+                    todas_noticias_instagram.append(post)
             except Exception as exc:
                 logger.warning("Error en item de cola %s/%s: %s", idx, len(queue_items), exc)
                 queue_remainder.append(noticia)
+                if _is_temp_media_rate_limited(exc):
+                    queue_remainder.extend(queue_items[idx:])
+                    logger.warning(
+                        "Se detiene Instagram formatter por rate limit de media temporal."
+                    )
+                    break
 
         save_instagram_queue(QUEUE_PATH, queue_remainder)
 
     if archivos_noticias:
         logger.info("Se encontraron %s archivos de noticias nuevos", len(archivos_noticias))
 
+        media_rate_limited = False
         for archivo in archivos_noticias:
             ruta_json = os.path.join(BASE_PATH, archivo)
             logger.info("Procesando: %s", archivo)
+            archivo_con_fallas = False
 
             try:
                 noticias = load_json(ruta_json, default=[])
@@ -389,19 +416,37 @@ def main():
                         )
                         continue
                     try:
-                        todas_noticias_instagram.append(_build_instagram_post(noticia, media_store))
-                        procesadas_archivo += 1
+                        post = _build_instagram_post(noticia, media_store)
+                        if post.get("imagenes_url"):
+                            todas_noticias_instagram.append(post)
+                            procesadas_archivo += 1
                     except Exception as exc:
+                        archivo_con_fallas = True
                         logger.warning("Error procesando noticia en %s: %s", archivo, exc)
+                        if _is_temp_media_rate_limited(exc):
+                            media_rate_limited = True
+                            logger.warning(
+                                "Se detiene procesamiento de archivos por rate limit de media temporal."
+                            )
+                            break
 
                 logger.info("Procesadas: %s noticias", procesadas_archivo)
-                if not usar_noticias_completas:
+                if not usar_noticias_completas and not archivo_con_fallas:
                     state["processed_files"].append(archivo)
                     state["processed_files"] = list(dict.fromkeys(state["processed_files"]))
                     _save_state(state)
+                elif archivo_con_fallas:
+                    logger.warning(
+                        "Archivo %s queda pendiente por fallas de media publica.",
+                        archivo,
+                    )
+                if media_rate_limited:
+                    break
 
             except Exception as e:
                 logger.warning("Error en %s: %s", archivo, e)
+                if _is_temp_media_rate_limited(e):
+                    break
 
     todas_noticias_instagram = _dedupe_instagram_posts(todas_noticias_instagram)
     if not todas_noticias_instagram:

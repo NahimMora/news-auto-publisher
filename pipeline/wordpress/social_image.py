@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import pillow_avif  # noqa: F401  (registers AVIF support with Pillow on import)
 from PIL import Image, ImageOps
 
 from .config import WordPressSettings

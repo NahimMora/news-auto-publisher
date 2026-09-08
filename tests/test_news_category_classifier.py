@@ -91,7 +91,7 @@ def test_ai_fallback():
 
     assert result == ["0d80fe16-527a-4e1e-89e3-6a85d1dc22bd"]
     assert client._completions.calls == 1
-    assert client._completions.last_kwargs["model"] == "gpt-4o-mini"
+    assert client._completions.last_kwargs["model"] == "gemini-3.1-flash-lite"
     assert client._completions.last_kwargs["temperature"] == 0
     assert client._completions.last_kwargs["max_tokens"] == 50
     assert client._completions.last_kwargs["timeout"] == 5

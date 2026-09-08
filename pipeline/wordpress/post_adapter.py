@@ -14,6 +14,8 @@ from pipeline.categorization.news_category_classifier import NewsCategoryClassif
 from utils.url_normalization import canonicalize_url_for_key
 
 from .config import WordPressSettings
+from .r2_og_image import build_social_og_meta
+from .seo_meta import generate_seo_meta
 
 
 WIX_TO_WORDPRESS_CATEGORY = {
@@ -80,22 +82,42 @@ class WordPressPostAdapter:
         news: dict,
         *,
         featured_media_id: int | None = None,
+        social_og_image_url: str | None = None,
     ) -> dict[str, Any]:
         title = str(news.get("titulo") or news.get("source_title") or "").strip()
         raw_paragraphs = news.get("parrafos") or []
         paragraphs = _flatten_paragraphs(raw_paragraphs)
+        content = self._content_html(raw_paragraphs, news)
+        excerpt = paragraphs[0] if paragraphs else ""
+
+        meta: dict[str, Any] = {"_source_id": self.source_id(news)}
+        if self.settings.enable_seo_meta:
+            seo_meta = generate_seo_meta(
+                title=title,
+                excerpt=excerpt,
+                content_html=content,
+                category=str(news.get("categoria") or news.get("category") or ""),
+                openai_client=self.openai_client,
+                model=self.settings.seo_meta_model,
+                timeout_seconds=self.settings.seo_meta_timeout_seconds,
+            )
+            meta.update(seo_meta.to_rank_math_meta())
+
         payload: dict[str, Any] = {
             "title": title,
-            "content": self._content_html(raw_paragraphs, news),
-            "excerpt": paragraphs[0] if paragraphs else "",
+            "content": content,
+            "excerpt": excerpt,
             "status": "publish",
-            "categories": [self.category_id(title, paragraphs[0] if paragraphs else "")],
+            "categories": [self.category_id(title, excerpt)],
             "author": self.settings.default_author_id,
             "date": _source_date(news),
-            "meta": {"_source_id": self.source_id(news)},
+            "meta": meta,
         }
         if featured_media_id:
             payload["featured_media"] = int(featured_media_id)
+        social_meta = build_social_og_meta(social_og_image_url)
+        if social_meta:
+            payload["meta"].update(social_meta)
         return payload
 
     def _content_html(self, items: list[Any], news: dict) -> str:

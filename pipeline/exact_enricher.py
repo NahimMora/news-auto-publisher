@@ -135,8 +135,8 @@ def detect_or_request_enrichment_operations(
 
     paragraphs_json = json.dumps(paragraphs, ensure_ascii=False)
     prompt = _PROMPT_TEMPLATE.replace("{paragraphs_json}", paragraphs_json)
-    model = os.getenv("OPENAI_EXACT_ENRICHER_MODEL", os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
-    timeout = _env_int("OPENAI_EXACT_ENRICHER_TIMEOUT", 20)
+    model = os.getenv("GEMINI_EXACT_ENRICHER_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"))
+    timeout = _env_int("GEMINI_EXACT_ENRICHER_TIMEOUT", 20)
 
     try:
         response = openai_client.chat.completions.create(

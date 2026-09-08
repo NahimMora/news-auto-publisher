@@ -7,12 +7,15 @@ import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 
+import pillow_avif  # noqa: F401  (registers AVIF support with Pillow on import)
 from PIL import Image, ImageOps
 
 from .config import WordPressSettings
 
 
 SUPPORTED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+# AVIF is deliberately excluded: Pillow can now *read* it (pillow-avif-plugin),
+# but WordPress media uploads should still get normalized to JPEG/PNG/WebP.
 
 
 @dataclass(frozen=True)

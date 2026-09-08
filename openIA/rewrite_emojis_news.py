@@ -15,7 +15,10 @@ if sys.platform == "win32":
     sys.stderr.reconfigure(encoding="utf-8")
 
 load_dotenv()
-openai.api_key = os.getenv("OPENAI_API_KEY")
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+openai.api_key = os.getenv("GEMINI_API_KEY")
+openai.base_url = GEMINI_OPENAI_BASE_URL
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 BASE_DIR = SCRIPT_DIR.parent
@@ -34,15 +37,15 @@ LOG_PATH = LOG_DIR / "rewrite_emojis_news.log"
 
 logger = configure_logger(__name__, str(LOG_PATH))
 
-OPENAI_RETRY_COUNT = int(os.getenv("OPENAI_RETRY_COUNT", "4"))
-OPENAI_RETRY_SLEEP = int(os.getenv("OPENAI_RETRY_SLEEP", "5"))
-OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "90"))
-BATCH_SIZE = int(os.getenv("OPENAI_BATCH_SIZE", "3"))
+GEMINI_RETRY_COUNT = int(os.getenv("GEMINI_RETRY_COUNT", "4"))
+GEMINI_RETRY_SLEEP = int(os.getenv("GEMINI_RETRY_SLEEP", "5"))
+GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "90"))
+BATCH_SIZE = int(os.getenv("GEMINI_BATCH_SIZE", "3"))
 STATE_PATH = SCRIPT_DIR.parent / "data" / "rewrite_emojis_state.json"
 IG_POSTED_STATE_PATH = SCRIPT_DIR.parent / "data" / "ig_posted.json"
 IG_FAILED_STATE_PATH = SCRIPT_DIR.parent / "data" / "ig_failed_uploads.json"
-RETRY_AFTER_HOURS = int(os.getenv("OPENAI_RETRY_AFTER_HOURS", "24"))
-MAX_FAILURES_BEFORE_SKIP = int(os.getenv("OPENAI_MAX_FAILURES_BEFORE_SKIP", "2"))
+RETRY_AFTER_HOURS = int(os.getenv("GEMINI_RETRY_AFTER_HOURS", "24"))
+MAX_FAILURES_BEFORE_SKIP = int(os.getenv("GEMINI_MAX_FAILURES_BEFORE_SKIP", "2"))
 
 PROMPT = """
 IMPORTANTE: Solo debes modificar el campo "texto_instagram".
@@ -141,21 +144,21 @@ def _merge_batch(batch_original, batch_items):
 
 
 def _call_openai(data_original):
-    for attempt in range(1, OPENAI_RETRY_COUNT + 1):
+    for attempt in range(1, GEMINI_RETRY_COUNT + 1):
         try:
             return openai.chat.completions.create(
-                model="gpt-4o-mini",
+                model=GEMINI_MODEL,
                 messages=[
                     {"role": "system", "content": PROMPT},
                     {"role": "user", "content": data_original},
                 ],
                 response_format={"type": "json_object"},
                 temperature=0,
-                timeout=OPENAI_TIMEOUT,
+                timeout=GEMINI_TIMEOUT,
             )
         except Exception as exc:
-            logger.warning("OpenAI error intento %s/%s: %s", attempt, OPENAI_RETRY_COUNT, exc)
-            time.sleep(OPENAI_RETRY_SLEEP * attempt)
+            logger.warning("Gemini error intento %s/%s: %s", attempt, GEMINI_RETRY_COUNT, exc)
+            time.sleep(GEMINI_RETRY_SLEEP * attempt)
     return None
 
 
@@ -294,7 +297,7 @@ def procesar_archivo(ruta_archivo):
 
         response = _call_openai(batch_text)
         if response is None:
-            logger.error("OpenAI fallo tras reintentos (batch %s-%s)", start, end)
+            logger.error("Gemini fallo tras reintentos (batch %s-%s)", start, end)
             fallos += 1
             continue
 
@@ -350,7 +353,7 @@ def procesar_todos_los_json():
         return
 
     if not openai.api_key:
-        logger.error("OPENAI_API_KEY no configurada")
+        logger.error("GEMINI_API_KEY no configurada")
         return
 
     encontrados = 0
