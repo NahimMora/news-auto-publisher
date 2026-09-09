@@ -156,6 +156,7 @@ Set `PUBLISH_THROTTLE_ENABLED=false`, `PUBLISH_BACKOFF_ON_429_ENABLED=false`,
 
 ## Out of scope
 
-R2/object storage offload is not implemented here; it remains a possible
-later phase if image-serving from Hostinger keeps causing preview failures
-even after throttling and purge are in place.
+The `POST /wp-json/holasalta/v1/purge-cache` endpoint itself is a WordPress-side
+build, not implemented in this repo (see above). R2/object storage offload for
+OG images and Instagram temp media, mentioned above as a possible later phase,
+has since been implemented — see `docs/R2_OG_IMAGES.md`.

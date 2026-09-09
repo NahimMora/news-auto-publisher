@@ -48,7 +48,7 @@ GEMINI_SEO_META_MODEL=gemini-3.1-flash-lite
 GEMINI_SEO_META_TIMEOUT=20
 ```
 
-See `docs/SEO_METADATA.md` for the field list, the OpenAI/fallback behavior,
+See `docs/SEO_METADATA.md` for the field list, the Gemini/fallback behavior,
 and the WordPress-side plugin requirement.
 
 Targets:
