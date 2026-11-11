@@ -10,8 +10,9 @@ import requests
 from dotenv import load_dotenv
 
 load_dotenv()
-API_KEY = os.getenv("OPENAI_API_KEY")
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")
+API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+GEMINI_CHAT_COMPLETIONS_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -31,9 +32,9 @@ LOG_PATH = os.path.join(LOG_DIR, "rewrite_news.log")
 
 logger = configure_logger(__name__, LOG_PATH, stream=sys.stdout)
 
-OPENAI_RETRY_COUNT = int(os.getenv("OPENAI_RETRY_COUNT", "4"))
-OPENAI_RETRY_SLEEP = int(os.getenv("OPENAI_RETRY_SLEEP", "3"))
-OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "60"))
+GEMINI_RETRY_COUNT = int(os.getenv("GEMINI_RETRY_COUNT", "4"))
+GEMINI_RETRY_SLEEP = int(os.getenv("GEMINI_RETRY_SLEEP", "3"))
+GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "60"))
 
 SESSION = requests.Session()
 
@@ -322,8 +323,8 @@ def estimar_costos(num_noticias):
     total_input = num_noticias * tokens_prompt
     total_output = num_noticias * tokens_respuesta
 
-    costo_input = (total_input / 1_000_000) * 2.50
-    costo_output = (total_output / 1_000_000) * 10.00
+    costo_input = (total_input / 1_000_000) * 0.25
+    costo_output = (total_output / 1_000_000) * 1.50
     costo_total = costo_input + costo_output
 
     return {
@@ -339,7 +340,7 @@ def estimar_costos(num_noticias):
 
 def _request_openai(payload):
     if not API_KEY:
-        logger.error("OPENAI_API_KEY no configurada")
+        logger.error("GEMINI_API_KEY no configurada")
         return None
 
     headers = {
@@ -347,32 +348,32 @@ def _request_openai(payload):
         "Content-Type": "application/json",
     }
 
-    for attempt in range(1, OPENAI_RETRY_COUNT + 1):
+    for attempt in range(1, GEMINI_RETRY_COUNT + 1):
         try:
             r = SESSION.post(
-                "https://api.openai.com/v1/chat/completions",
+                GEMINI_CHAT_COMPLETIONS_URL,
                 headers=headers,
                 json=payload,
-                timeout=OPENAI_TIMEOUT,
+                timeout=GEMINI_TIMEOUT,
             )
         except requests.RequestException as exc:
-            logger.warning("OpenAI error intento %s/%s: %s", attempt, OPENAI_RETRY_COUNT, exc)
-            time.sleep(OPENAI_RETRY_SLEEP)
+            logger.warning("Gemini error intento %s/%s: %s", attempt, GEMINI_RETRY_COUNT, exc)
+            time.sleep(GEMINI_RETRY_SLEEP)
             continue
 
         if r.status_code in (429, 500, 502, 503, 504):
-            logger.warning("OpenAI HTTP %s intento %s/%s", r.status_code, attempt, OPENAI_RETRY_COUNT)
-            time.sleep(OPENAI_RETRY_SLEEP)
+            logger.warning("Gemini HTTP %s intento %s/%s", r.status_code, attempt, GEMINI_RETRY_COUNT)
+            time.sleep(GEMINI_RETRY_SLEEP)
             continue
 
         if r.status_code != 200:
-            logger.warning("OpenAI HTTP %s: %s", r.status_code, r.text[:300])
+            logger.warning("Gemini HTTP %s: %s", r.status_code, r.text[:300])
             return None
 
         try:
             return r.json()
         except ValueError:
-            logger.warning("Respuesta OpenAI no JSON")
+            logger.warning("Respuesta Gemini no JSON")
             return None
 
     return None
@@ -394,7 +395,7 @@ def call_openai_safe(titulo_original, primer_parrafo):
 
     data = _request_openai(payload)
     if not data:
-        logger.error("Fallo OpenAI, se mantiene titulo original")
+        logger.error("Fallo Gemini, se mantiene titulo original")
         normalized = _normalize_locality_title(titulo_original, titulo_original, primer_parrafo)
         return _shorten_title_with_openai(normalized, titulo_original, primer_parrafo)
 

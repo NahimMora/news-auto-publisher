@@ -67,6 +67,7 @@ def test_publish_with_retry_excludes_invalid_carousel_item(monkeypatch, tmp_path
         return {"id": "ig-ok"}
 
     monkeypatch.setattr(module, "subir_carrusel", fake_subir_carrusel)
+    monkeypatch.setattr(module, "_recover_invalid_media_url", lambda post, failed_url: False)
 
     post = {
         "ig_key": "post-1",
@@ -81,6 +82,110 @@ def test_publish_with_retry_excludes_invalid_carousel_item(monkeypatch, tmp_path
     assert calls == [
         ["good-1.jpg", "bad.webp", "good-2.jpg"],
         ["good-1.jpg", "good-2.jpg"],
+    ]
+
+
+def test_publish_with_retry_rehosts_invalid_single_image(monkeypatch, tmp_path):
+    module = _load_ig_client(monkeypatch, tmp_path)
+    calls = []
+
+    def fake_subir_imagen_unica(url, caption):
+        calls.append(url)
+        if url == "bad.jpg":
+            return {
+                "error": {
+                    "code": 9004,
+                    "error_subcode": 2207052,
+                    "message": "Only photo or video can be accepted as media type.",
+                },
+                "_failed_url": "bad.jpg",
+            }
+        return {"id": "ig-ok"}
+
+    def fake_normalize(url, post_key, image_idx, title_text, is_primary, has_multiple, providers=None):
+        assert url == "bad.jpg"
+        assert post_key == "post-1"
+        assert image_idx == 1
+        assert is_primary is True
+        assert has_multiple is False
+        assert providers == ["r2"]
+        return "fixed.jpg"
+
+    monkeypatch.setattr(module, "subir_imagen_unica", fake_subir_imagen_unica)
+    monkeypatch.setattr(module, "_normalize_image_url_for_instagram", fake_normalize)
+
+    post = {
+        "ig_key": "post-1",
+        "titulo": "Titulo",
+        "caption": "caption",
+        "imagenes": ["bad.jpg"],
+        "temporary_media": [{"provider": "wordpress", "source_url": "bad.jpg"}],
+    }
+
+    result = module._publish_with_retry(post)
+
+    assert result == {"id": "ig-ok"}
+    assert post["imagenes"] == ["fixed.jpg"]
+    assert calls == ["bad.jpg", "fixed.jpg"]
+
+
+def test_r2_temp_url_is_treated_as_prepared_media(monkeypatch, tmp_path):
+    module = _load_ig_client(monkeypatch, tmp_path)
+    url = "https://media.example.test/instagram-temp/ig-key/image.jpg"
+
+    assert module._temporary_provider_for_url({}, url) == "r2"
+    assert module._is_prepared_temporary_url({}, url) is True
+
+
+def test_publish_with_retry_media_adjustments_do_not_consume_generic_attempts(monkeypatch, tmp_path):
+    module = _load_ig_client(monkeypatch, tmp_path)
+    module.POST_RETRY_COUNT = 1
+    calls = []
+
+    def fake_subir_carrusel(urls, caption):
+        calls.append(list(urls))
+        if "bad-1.jpg" in urls:
+            return {
+                "error": {
+                    "code": 9004,
+                    "error_subcode": 2207052,
+                    "message": "Only photo or video can be accepted as media type.",
+                },
+                "_failed_url": "bad-1.jpg",
+            }
+        if "bad-2.jpg" in urls:
+            return {
+                "error": {
+                    "code": 9004,
+                    "error_subcode": 2207052,
+                    "message": "Only photo or video can be accepted as media type.",
+                },
+                "_failed_url": "bad-2.jpg",
+            }
+        return {"id": "ig-ok"}
+
+    def fake_subir_imagen_unica(url, caption):
+        calls.append([url])
+        return {"id": "ig-ok"}
+
+    monkeypatch.setattr(module, "subir_carrusel", fake_subir_carrusel)
+    monkeypatch.setattr(module, "subir_imagen_unica", fake_subir_imagen_unica)
+    monkeypatch.setattr(module, "_recover_invalid_media_url", lambda post, failed_url: False)
+
+    post = {
+        "ig_key": "post-1",
+        "caption": "caption",
+        "imagenes": ["good.jpg", "bad-1.jpg", "bad-2.jpg"],
+    }
+
+    result = module._publish_with_retry(post)
+
+    assert result == {"id": "ig-ok"}
+    assert post["imagenes"] == ["good.jpg"]
+    assert calls == [
+        ["good.jpg", "bad-1.jpg", "bad-2.jpg"],
+        ["good.jpg", "bad-2.jpg"],
+        ["good.jpg"],
     ]
 
 

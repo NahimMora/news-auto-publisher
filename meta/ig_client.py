@@ -59,6 +59,16 @@ IG_MIN_ASPECT_RATIO = float(os.getenv("IG_MIN_ASPECT_RATIO", "0.8"))
 IG_MAX_ASPECT_RATIO = float(os.getenv("IG_MAX_ASPECT_RATIO", "1.91"))
 TEMP_UPLOAD_RETRY_COUNT = int(os.getenv("IG_TEMP_UPLOAD_RETRY_COUNT", os.getenv("WIX_UPLOAD_RETRY_COUNT", "3")))
 TEMP_UPLOAD_RETRY_SLEEP = int(os.getenv("IG_TEMP_UPLOAD_RETRY_SLEEP", os.getenv("WIX_UPLOAD_RETRY_SLEEP", "3")))
+TEMP_MEDIA_PROVIDERS = {
+    "r2",
+    "wordpress",
+    "wix",
+}
+IG_TEMP_MEDIA_FALLBACK_PROVIDERS = os.getenv(
+    "IG_TEMP_MEDIA_FALLBACK_PROVIDERS",
+    "r2",
+)
+IG_MEDIA_RECOVERY_MAX_REHOSTS = int(os.getenv("IG_MEDIA_RECOVERY_MAX_REHOSTS", str(MAX_CAROUSEL)))
 IG_REBUILD_LAYOUT_ON_SOURCE_URLS = os.getenv("IG_REBUILD_LAYOUT_ON_SOURCE_URLS", "1") != "0"
 IG_WATERMARK_PATH = os.getenv(
     "IG_WATERMARK_PATH",
@@ -87,6 +97,19 @@ IG_TITLE_SHADOW_OFFSET = tuple(map(int, os.getenv("IG_TITLE_SHADOW_OFFSET", "3,3
 session = requests.Session()
 _page_access_token = None
 _temporary_media_store = None
+
+
+class TemporaryMediaRateLimitError(RuntimeError):
+    pass
+
+
+IMAGE_FETCH_HEADERS = {
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "User-Agent": os.getenv(
+        "IG_MEDIA_FETCH_USER_AGENT",
+        "Mozilla/5.0 (compatible; HolaSaltaInstagramPublisher/1.0)",
+    ),
+}
 
 
 def _load_state():
@@ -287,7 +310,66 @@ def _is_wix_media_url(url):
     return isinstance(url, str) and "static.wixstatic.com" in url
 
 
+def _is_r2_temp_media_url(url):
+    return isinstance(url, str) and "/instagram-temp/" in url
+
+
+def _parse_temp_media_providers(raw_value, default=None):
+    raw_items = []
+    if raw_value:
+        raw_items = str(raw_value).split(",")
+    elif default:
+        raw_items = list(default)
+
+    providers = []
+    for item in raw_items:
+        provider = str(item or "").strip().lower()
+        if provider == "off":
+            continue
+        if provider not in TEMP_MEDIA_PROVIDERS:
+            logger.warning("Proveedor temporal IG ignorado: %s", provider)
+            continue
+        if provider not in providers:
+            providers.append(provider)
+    return providers
+
+
+def _default_temp_media_providers():
+    providers = _parse_temp_media_providers(os.getenv("IG_TEMP_MEDIA_PROVIDERS", ""), ["r2"])
+    return providers or ["r2"]
+
+
+def _temporary_provider_for_url(post, url):
+    if _is_r2_temp_media_url(url):
+        return "r2"
+    if _is_wix_media_url(url):
+        return "wix"
+    if isinstance(url, str) and "/wp-content/uploads/" in url:
+        return "wordpress"
+    for item in post.get("temporary_media") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("source_url") == url:
+            provider = str(item.get("provider") or "").strip().lower()
+            if provider in TEMP_MEDIA_PROVIDERS:
+                return provider
+    return ""
+
+
+def _recovery_temp_media_providers(post, failed_url):
+    current_provider = _temporary_provider_for_url(post, failed_url)
+    configured = _parse_temp_media_providers(IG_TEMP_MEDIA_FALLBACK_PROVIDERS, ["r2"])
+    if not configured:
+        configured = _default_temp_media_providers()
+
+    ordered = [provider for provider in configured if provider != current_provider]
+    ordered.extend(provider for provider in configured if provider == current_provider)
+    return ordered or _default_temp_media_providers()
+
+
 def _is_prepared_temporary_url(post, url):
+    if _is_r2_temp_media_url(url):
+        return True
     if _is_wix_media_url(url):
         return True
     for item in post.get("temporary_media") or []:
@@ -303,36 +385,53 @@ def _is_supported_instagram_ratio(width, height):
     return IG_MIN_ASPECT_RATIO <= ratio <= IG_MAX_ASPECT_RATIO
 
 
-def _upload_prepared_media(file_path, file_name, ig_key):
-    for attempt in range(1, TEMP_UPLOAD_RETRY_COUNT + 1):
-        try:
-            media = _get_temporary_media_store().upload(
-                file_path,
-                file_name=file_name,
-                ig_key=ig_key,
-            )
-            if media.source_url:
-                return media.source_url
-        except Exception as exc:
-            logger.warning(
-                "Upload temporal fallido %s/%s: %s",
-                attempt,
-                TEMP_UPLOAD_RETRY_COUNT,
-                exc,
-            )
-        time.sleep(TEMP_UPLOAD_RETRY_SLEEP)
+def _is_temporary_media_rate_limit_error(exc):
+    return "temporary_media_rate_limited" in str(exc).lower()
+
+
+def _upload_prepared_media(file_path, file_name, ig_key, providers=None):
+    provider_order = _parse_temp_media_providers("", providers) if providers else _default_temp_media_providers()
+    for provider in provider_order:
+        for attempt in range(1, TEMP_UPLOAD_RETRY_COUNT + 1):
+            try:
+                media = _get_temporary_media_store().upload(
+                    file_path,
+                    file_name=file_name,
+                    ig_key=ig_key,
+                    provider=provider,
+                )
+                if media.source_url:
+                    logger.info(
+                        "Upload temporal IG OK provider=%s media_id=%s",
+                        media.provider,
+                        media.media_id,
+                    )
+                    return media.source_url
+            except Exception as exc:
+                logger.warning(
+                    "Upload temporal IG provider=%s fallido %s/%s: %s",
+                    provider,
+                    attempt,
+                    TEMP_UPLOAD_RETRY_COUNT,
+                    exc,
+                )
+                if _is_temporary_media_rate_limit_error(exc):
+                    raise TemporaryMediaRateLimitError(str(exc)) from exc
+            time.sleep(TEMP_UPLOAD_RETRY_SLEEP)
     return None
 
 
 def _inspect_remote_image(url):
     try:
-        resp = session.get(url, timeout=REQUEST_TIMEOUT)
+        resp = session.get(url, timeout=REQUEST_TIMEOUT, headers=IMAGE_FETCH_HEADERS)
         resp.raise_for_status()
         content_type = resp.headers.get("Content-Type", "")
         with Image.open(BytesIO(resp.content)) as img:
             width, height = img.size
+            image_format = img.format or ""
         return {
             "content_type": content_type,
+            "format": image_format,
             "width": width,
             "height": height,
             "ratio_ok": _is_supported_instagram_ratio(width, height),
@@ -390,10 +489,26 @@ def _build_layout_image(source_path, post_key, image_idx, title_text, is_primary
     )
 
 
-def _normalize_image_url_for_instagram(url, post_key, image_idx, title_text, is_primary, has_multiple):
+def _normalize_image_url_for_instagram(
+    url,
+    post_key,
+    image_idx,
+    title_text,
+    is_primary,
+    has_multiple,
+    providers=None,
+):
     os.makedirs(MEDIA_PREP_DIR, exist_ok=True)
     base_name = f"{post_key}_{image_idx}"
-    source_path = process_image(url, f"{base_name}_src.jpg", MEDIA_PREP_DIR, max_width=1080)
+    source_path = process_image(
+        url,
+        f"{base_name}_src.jpg",
+        MEDIA_PREP_DIR,
+        max_width=1080,
+        session=session,
+        timeout=REQUEST_TIMEOUT,
+        headers=IMAGE_FETCH_HEADERS,
+    )
     if not source_path:
         return None
 
@@ -421,14 +536,15 @@ def _normalize_image_url_for_instagram(url, post_key, image_idx, title_text, is_
 
     extension = mimetypes.guess_extension("image/jpeg") or ".jpg"
     upload_name = f"{base_name}{extension}"
-    public_url = _upload_prepared_media(normalized_path, upload_name, post_key)
-
-    for temp_path in (source_path, normalized_path):
-        try:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
-        except OSError:
-            pass
+    try:
+        public_url = _upload_prepared_media(normalized_path, upload_name, post_key, providers=providers)
+    finally:
+        for temp_path in (source_path, normalized_path):
+            try:
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
 
     if public_url:
         logger.info(
@@ -480,18 +596,23 @@ def _prepare_post_images(post, force_all=False):
             )
             should_normalize = True
 
-        if image_info is None and not _is_prepared_temporary_url(post_copy, url):
+        if image_info is None:
             should_normalize = True
 
         if should_normalize:
-            normalized_url = _normalize_image_url_for_instagram(
-                url,
-                post_copy["ig_key"],
-                idx,
-                title_text,
-                is_primary=is_primary,
-                has_multiple=len(imagenes) > 1,
-            )
+            try:
+                normalized_url = _normalize_image_url_for_instagram(
+                    url,
+                    post_copy["ig_key"],
+                    idx,
+                    title_text,
+                    is_primary=is_primary,
+                    has_multiple=len(imagenes) > 1,
+                )
+            except TemporaryMediaRateLimitError:
+                post_copy["_rate_limited"] = True
+                post_copy["imagenes"] = normalized_urls + imagenes[idx - 1 :]
+                return post_copy
             if normalized_url:
                 normalized_urls.append(normalized_url)
                 continue
@@ -673,6 +794,56 @@ def _prune_failed_posts_from_source_files(failed_state):
         _remove_post_from_instagram_files(post_key)
 
 
+def _replace_image_url(post, old_url, new_url):
+    imagenes = post.get("imagenes") or []
+    replaced = False
+    updated = []
+    for url in imagenes:
+        if url == old_url:
+            updated.append(new_url)
+            replaced = True
+        else:
+            updated.append(url)
+    if replaced:
+        post["imagenes"] = updated
+    return replaced
+
+
+def _recover_invalid_media_url(post, failed_url):
+    imagenes = post.get("imagenes") or []
+    if not failed_url or failed_url not in imagenes:
+        return False
+
+    post_key = post.get("ig_key") or "sin_clave"
+    image_idx = imagenes.index(failed_url) + 1
+    title_text = _sanitize_layout_title(
+        post.get("titulo") or _extract_title_from_caption(post.get("caption", ""))
+    )
+    providers = _recovery_temp_media_providers(post, failed_url)
+
+    logger.warning(
+        "Meta rechazo media IG. Se rehosteara %s con proveedores: %s",
+        failed_url,
+        ",".join(providers),
+    )
+    recovered_url = _normalize_image_url_for_instagram(
+        failed_url,
+        post_key,
+        image_idx,
+        title_text,
+        is_primary=image_idx == 1,
+        has_multiple=len(imagenes) > 1,
+        providers=providers,
+    )
+    if not recovered_url or recovered_url == failed_url:
+        return False
+
+    replaced = _replace_image_url(post, failed_url, recovered_url)
+    if replaced:
+        logger.warning("Media IG rehosteada tras rechazo de Meta: %s -> %s", failed_url, recovered_url)
+    return replaced
+
+
 def _publish_with_retry(post):
     imagenes = post.get("imagenes") or []
     caption = repair_mojibake(post.get("caption") or "")
@@ -681,8 +852,13 @@ def _publish_with_retry(post):
         post["titulo"] = repair_mojibake(post.get("titulo") or "")
     post_key = post.get("ig_key") or "sin_clave"
     normalized_after_error = False
+    recovered_invalid_urls = set()
+    recovery_count = 0
+    media_adjustments = 0
+    media_adjustment_limit = max(MAX_CAROUSEL * 2, POST_RETRY_COUNT)
+    generic_attempts = 0
 
-    for attempt in range(1, POST_RETRY_COUNT + 1):
+    while generic_attempts < POST_RETRY_COUNT:
         if len(imagenes) == 1:
             result = subir_imagen_unica(imagenes[0], caption)
         else:
@@ -710,6 +886,31 @@ def _publish_with_retry(post):
 
         if _is_non_retryable_media_error(result):
             failed_url = result.get("_failed_url")
+            if (
+                failed_url
+                and failed_url in imagenes
+                and failed_url not in recovered_invalid_urls
+                and recovery_count < IG_MEDIA_RECOVERY_MAX_REHOSTS
+            ):
+                recovered_invalid_urls.add(failed_url)
+                recovery_count += 1
+                try:
+                    recovered = _recover_invalid_media_url(post, failed_url)
+                except TemporaryMediaRateLimitError as exc:
+                    logger.error("Rate limit preparando media IG: %s", exc)
+                    return {"rate_limited": True, "error": str(exc)}
+                if recovered:
+                    imagenes = post.get("imagenes") or []
+                    media_adjustments += 1
+                    if media_adjustments > media_adjustment_limit:
+                        logger.error("Demasiados ajustes de media IG para %s", post_key)
+                        return {
+                            "failed_permanently": True,
+                            "reason": "invalid_media",
+                            "error": result,
+                        }
+                    continue
+
             if failed_url and len(imagenes) > 1 and failed_url in imagenes:
                 logger.warning(
                     "Se excluira la imagen invalida del carrusel y se reintentara: %s",
@@ -718,6 +919,14 @@ def _publish_with_retry(post):
                 imagenes = [img for img in imagenes if img != failed_url]
                 post["imagenes"] = imagenes
                 if imagenes:
+                    media_adjustments += 1
+                    if media_adjustments > media_adjustment_limit:
+                        logger.error("Demasiados ajustes de media IG para %s", post_key)
+                        return {
+                            "failed_permanently": True,
+                            "reason": "invalid_media",
+                            "error": result,
+                        }
                     continue
 
             logger.error("Error de media no reintentable: %s", result)
@@ -727,8 +936,9 @@ def _publish_with_retry(post):
                 "error": result,
             }
 
-        logger.warning("Fallo publicacion intento %s/%s", attempt, POST_RETRY_COUNT)
-        if attempt < POST_RETRY_COUNT:
+        generic_attempts += 1
+        logger.warning("Fallo publicacion intento %s/%s", generic_attempts, POST_RETRY_COUNT)
+        if generic_attempts < POST_RETRY_COUNT:
             time.sleep(POST_RETRY_SLEEP)
 
     return None
@@ -1005,6 +1215,10 @@ if __name__ == "__main__":
 
             prepared_post = _prepare_post_images(post)
             queue[idx] = prepared_post
+            if prepared_post.get("_rate_limited"):
+                logger.warning("Se detiene la publicacion por rate limit preparando media temporal.")
+                _save_pending(queue[idx:], "rate_limited")
+                break
             imagenes = prepared_post.get("imagenes") or []
             if len(imagenes) > MAX_CAROUSEL:
                 logger.warning("Carrusel con %s imagenes, limitando a %s", len(imagenes), MAX_CAROUSEL)

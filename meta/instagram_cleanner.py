@@ -209,7 +209,7 @@ def main():
     temporary_cleanup = temporary_store.cleanup_confirmed(posted_keys)
     if temporary_cleanup["failed"]:
         logger.warning(
-            "Limpieza temporal WordPress/Wix pendiente: deleted=%s failed=%s",
+            "Limpieza temporal R2/WordPress/Wix pendiente: deleted=%s failed=%s",
             temporary_cleanup["deleted"],
             temporary_cleanup["failed"],
         )

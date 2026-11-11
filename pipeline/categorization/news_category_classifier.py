@@ -157,7 +157,7 @@ class NewsCategoryClassifier:
     def _call_openai(self, title: str, excerpt: str | None = None) -> str | None:
         try:
             response = self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
+                model="gemini-3.1-flash-lite",
                 response_format={"type": "json_object"},
                 messages=[
                     {"role": "system", "content": self._SYSTEM_PROMPT},

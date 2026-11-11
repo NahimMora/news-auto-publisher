@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,8 @@ from requests import Response
 from requests.auth import HTTPBasicAuth
 
 from .config import WordPressSettings
+
+logger = logging.getLogger(__name__)
 
 
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -167,6 +171,43 @@ class WordPressClient:
         )
 
     def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry_side_effects: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        backoff_attempts = 0
+        while True:
+            try:
+                return self._request_with_retries(
+                    method, url, retry_side_effects=retry_side_effects, **kwargs
+                )
+            except WordPressError as exc:
+                if (
+                    exc.status_code == 429
+                    and self.settings.publish_backoff_on_429_enabled
+                    and backoff_attempts < self.settings.publish_429_max_retries
+                ):
+                    backoff_attempts += 1
+                    jitter = random.uniform(0, self.settings.publish_429_backoff_jitter_seconds)
+                    wait_seconds = self.settings.publish_429_backoff_seconds + jitter
+                    logger.warning(
+                        "Received HTTP 429 from %s %s, backing off for %.0f seconds",
+                        method,
+                        url,
+                        wait_seconds,
+                    )
+                    time.sleep(wait_seconds)
+                    logger.info("Retrying after 429 for %s %s", method, url)
+                    continue
+                if exc.status_code == 429:
+                    logger.warning("Max 429 retries reached for %s %s", method, url)
+                    logger.warning("Continuing with existing failure handling")
+                raise
+
+    def _request_with_retries(
         self,
         method: str,
         url: str,
